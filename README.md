@@ -449,7 +449,3 @@ No dashboard screenshots are currently committed in this repository (only the st
 - Add end-to-end tests (e.g., Playwright) covering core patient, doctor, emergency, and admin flows.
 
 ---
-
-## 15. Contributors
-
-- **Vaibhav Gupta** — Full-stack development, system architecture, security hardening, automated testing, CI pipeline, and documentation.
