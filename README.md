@@ -24,7 +24,6 @@ Breathline is a full-stack healthcare management platform built with Next.js 15 
 12. [Local Development Setup](#12-local-development-setup)
 13. [Live Demo and Screenshots](#13-live-demo-and-screenshots)
 14. [Limitations and Future Enhancements](#14-limitations-and-future-enhancements)
-15. [Contributors](#15-contributors)
 
 ---
 
