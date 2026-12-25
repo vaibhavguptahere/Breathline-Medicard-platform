@@ -1,8 +1,6 @@
 import { authenticateToken } from '@/middleware/auth';
-
-// Rate limiting storage (in production, use Redis or database)
-const rateLimitStore = new Map();
-const DAILY_LIMIT = 50; // 50 requests per day per user
+import { aiDailyLimiter } from '@/lib/rateLimit';
+import { handleApiError } from '@/lib/errors';
 
 export async function GET(request) {
   try {
@@ -12,40 +10,16 @@ export async function GET(request) {
     }
 
     const { user } = auth;
-    const rateLimitInfo = getRateLimitInfo(user._id);
+    const info = aiDailyLimiter.peek(String(user._id));
 
     return Response.json({
-      dailyLimit: DAILY_LIMIT,
-      used: rateLimitInfo.used,
-      remaining: rateLimitInfo.remaining,
-      resetTime: rateLimitInfo.resetTime,
-      percentage: Math.round((rateLimitInfo.used / DAILY_LIMIT) * 100)
+      dailyLimit: info.limit,
+      used: info.used,
+      remaining: info.remaining,
+      resetTime: info.resetAt,
+      percentage: Math.round((info.used / info.limit) * 100),
     });
   } catch (error) {
-    console.error('Rate limit check error:', error);
-    return Response.json({ error: 'Internal server error' }, { status: 500 });
+    return handleApiError(error, { request, route: 'GET /api/ai/rate-limit' });
   }
-}
-
-function getRateLimitInfo(userId) {
-  const today = new Date().toDateString();
-  const userKey = `${userId}_${today}`;
-  
-  const userLimit = rateLimitStore.get(userKey) || { count: 0, date: today };
-  
-  // Reset if it's a new day
-  if (userLimit.date !== today) {
-    userLimit.count = 0;
-    userLimit.date = today;
-  }
-  
-  const remaining = DAILY_LIMIT - userLimit.count;
-  const resetTime = new Date();
-  resetTime.setHours(24, 0, 0, 0); // Next midnight
-  
-  return {
-    used: userLimit.count,
-    remaining: Math.max(0, remaining),
-    resetTime: resetTime.toISOString()
-  };
 }

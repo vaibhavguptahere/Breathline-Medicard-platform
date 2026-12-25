@@ -1,111 +1,118 @@
-import { authenticateToken } from '@/middleware/auth';
+import { requireAuth } from '@/middleware/auth';
 import MedicalRecord from '@/models/MedicalRecord';
 import User from '@/models/User';
 import connectDB from '@/lib/mongodb';
+import {
+  ALLOWED_ACCESS_LEVELS,
+  ALLOWED_RECORD_CATEGORIES,
+  isValidObjectId,
+  normalizeEmail,
+} from '@/lib/validation';
+import { recordAuditEvent } from '@/lib/services/auditService';
+import { handleApiError, NotFoundError, ValidationError } from '@/lib/errors';
+import { getRequestId } from '@/lib/logger';
 
 export async function GET(request) {
+  const requestId = getRequestId(request);
   try {
-    const auth = await authenticateToken(request);
+    const auth = await requireAuth(request, ['patient']);
     if (auth.error) {
-      return Response.json({ error: auth.error }, { status: auth.status });
+      return Response.json(
+        { error: auth.error, code: auth.code, requestId },
+        { status: auth.status, headers: { 'X-Request-Id': requestId } }
+      );
     }
 
     const { user } = auth;
-    if (user.role !== 'patient') {
-      return Response.json({ error: 'Access denied' }, { status: 403 });
-    }
-
     await connectDB();
 
-    // Get all medical records for this patient that have access permissions
     const recordsWithAccess = await MedicalRecord.find({
       patientId: user._id,
       'accessPermissions.granted': true,
     }).populate('accessPermissions.doctorId', 'profile.firstName profile.lastName profile.specialization profile.hospital email');
 
-    // Extract unique shared access entries
     const sharedAccessMap = new Map();
 
-    recordsWithAccess.forEach(record => {
-      record.accessPermissions.forEach(permission => {
+    recordsWithAccess.forEach((record) => {
+      record.accessPermissions.forEach((permission) => {
         if (permission.granted && permission.doctorId) {
           const doctorId = permission.doctorId._id.toString();
-          
+
           if (!sharedAccessMap.has(doctorId)) {
-            // Determine status based on expiration
             const now = new Date();
-            let status = 'active';
-            if (permission.expiresAt && permission.expiresAt < now) {
-              status = 'expired';
-            }
+            const status = permission.expiresAt && permission.expiresAt < now ? 'expired' : 'active';
 
             sharedAccessMap.set(doctorId, {
               id: doctorId,
               doctor: {
-                name: `${permission.doctorId.profile.firstName} ${permission.doctorId.profile.lastName}`,
+                name: `${permission.doctorId.profile?.firstName || ''} ${permission.doctorId.profile?.lastName || ''}`.trim(),
                 email: permission.doctorId.email,
-                specialization: permission.doctorId.profile.specialization || 'General Practice',
-                hospital: permission.doctorId.profile.hospital || 'Not specified',
+                specialization: permission.doctorId.profile?.specialization || 'General Practice',
+                hospital: permission.doctorId.profile?.hospital || 'Not specified',
               },
               accessLevel: permission.accessLevel || 'read',
-              status: status,
+              status,
               grantedAt: permission.grantedAt,
               expiresAt: permission.expiresAt,
-              recordCategories: ['all'], // Simplified for now
+              recordCategories: ['all'],
               recordCount: 0,
             });
           }
-          
-          // Increment record count
+
           const access = sharedAccessMap.get(doctorId);
           access.recordCount++;
         }
       });
     });
 
-    const sharedAccess = Array.from(sharedAccessMap.values());
-
-    return Response.json({ sharedAccess });
+    return Response.json(
+      { sharedAccess: Array.from(sharedAccessMap.values()) },
+      { headers: { 'X-Request-Id': requestId } }
+    );
   } catch (error) {
-    console.error('Get shared access error:', error);
-    return Response.json({ error: 'Internal server error' }, { status: 500 });
+    return handleApiError(error, { request, requestId, route: 'GET /api/auth/patient/shared-access' });
   }
 }
 
 export async function POST(request) {
+  const requestId = getRequestId(request);
   try {
-    const auth = await authenticateToken(request);
+    const auth = await requireAuth(request, ['patient']);
     if (auth.error) {
-      return Response.json({ error: auth.error }, { status: auth.status });
+      return Response.json(
+        { error: auth.error, code: auth.code, requestId },
+        { status: auth.status, headers: { 'X-Request-Id': requestId } }
+      );
     }
 
     const { user } = auth;
-    if (user.role !== 'patient') {
-      return Response.json({ error: 'Access denied' }, { status: 403 });
-    }
-
     const body = await request.json();
-    const { doctorId, doctorEmail, accessLevel, expiresIn, recordCategories } = body;
+    const { doctorId, doctorEmail, accessLevel = 'read', expiresIn = '30d', recordCategories } = body;
 
     if (!doctorId && !doctorEmail) {
-      return Response.json({ error: 'Doctor ID or email is required' }, { status: 400 });
+      throw new ValidationError('Doctor ID or email is required');
+    }
+
+    if (!ALLOWED_ACCESS_LEVELS.includes(accessLevel)) {
+      throw new ValidationError(`Invalid access level. Allowed: ${ALLOWED_ACCESS_LEVELS.join(', ')}`);
     }
 
     await connectDB();
 
-    // Find the doctor by ID or email
     let doctor;
     if (doctorId) {
+      if (!isValidObjectId(String(doctorId))) {
+        throw new ValidationError('Invalid doctor ID');
+      }
       doctor = await User.findById(doctorId);
     } else {
-      doctor = await User.findOne({ email: doctorEmail, role: 'doctor' });
+      doctor = await User.findOne({ email: normalizeEmail(doctorEmail), role: 'doctor' });
     }
 
     if (!doctor || doctor.role !== 'doctor') {
-      return Response.json({ error: 'Doctor not found' }, { status: 404 });
+      throw new NotFoundError('Doctor not found');
     }
 
-    // Calculate expiration date
     const expirationDate = new Date();
     switch (expiresIn) {
       case '7d':
@@ -124,35 +131,53 @@ export async function POST(request) {
         expirationDate.setDate(expirationDate.getDate() + 30);
     }
 
-    // Determine which records to grant access to
     const query = { patientId: user._id };
-    if (recordCategories && !recordCategories.includes('all')) {
+    if (Array.isArray(recordCategories) && recordCategories.length > 0 && !recordCategories.includes('all')) {
+      const invalidCategories = recordCategories.filter((c) => !ALLOWED_RECORD_CATEGORIES.includes(c));
+      if (invalidCategories.length > 0) {
+        throw new ValidationError('Invalid record category provided');
+      }
       query.category = { $in: recordCategories };
     }
 
-    // Update medical records with new access permission
-    const updateResult = await MedicalRecord.updateMany(
-      query,
-      {
-        $push: {
-          accessPermissions: {
-            doctorId: doctor._id,
-            granted: true,
-            grantedAt: new Date(),
-            expiresAt: expirationDate,
-            accessLevel: accessLevel || 'read',
-          }
-        }
-      }
-    );
+    const updateResult = await MedicalRecord.updateMany(query, {
+      $push: {
+        accessPermissions: {
+          doctorId: doctor._id,
+          granted: true,
+          grantedAt: new Date(),
+          expiresAt: expirationDate,
+          accessLevel,
+        },
+      },
+    });
 
-    return Response.json({
-      message: 'Access shared successfully',
-      accessId: `${doctor._id}_${Date.now()}`,
-      recordsUpdated: updateResult.modifiedCount,
-    }, { status: 201 });
+    await recordAuditEvent({
+      action: 'PATIENT_ACCESS_GRANTED',
+      actorId: user._id,
+      actorRole: 'patient',
+      targetType: 'doctor',
+      targetId: doctor._id,
+      description: `Patient granted ${accessLevel} access to ${updateResult.modifiedCount} record(s)`,
+      details: {
+        accessLevel,
+        expiresAt: expirationDate.toISOString(),
+        recordsUpdated: updateResult.modifiedCount,
+      },
+      severity: 'medium',
+      status: 'success',
+      request,
+    });
+
+    return Response.json(
+      {
+        message: 'Access shared successfully',
+        accessId: `${doctor._id}_${Date.now()}`,
+        recordsUpdated: updateResult.modifiedCount,
+      },
+      { status: 201, headers: { 'X-Request-Id': requestId } }
+    );
   } catch (error) {
-    console.error('Share access error:', error);
-    return Response.json({ error: 'Internal server error' }, { status: 500 });
+    return handleApiError(error, { request, requestId, route: 'POST /api/auth/patient/shared-access' });
   }
 }

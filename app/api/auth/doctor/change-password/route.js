@@ -1,48 +1,37 @@
-import { authenticateToken } from '@/middleware/auth';
-import User from '@/models/User';
-import { verifyPassword, hashPassword } from '@/lib/auth';
 import connectDB from '@/lib/mongodb';
+import { requireAuth } from '@/middleware/auth';
+import { changeUserPassword } from '@/lib/services/authService';
+import { authLimiter, enforceRateLimit } from '@/lib/rateLimit';
+import { handleApiError } from '@/lib/errors';
+import { getRequestId } from '@/lib/logger';
 
 export async function POST(request) {
+  const requestId = getRequestId(request);
+  const rateLimitResponse = enforceRateLimit(request, authLimiter, 'change-password');
+  if (rateLimitResponse) return rateLimitResponse;
+
   try {
-    const auth = await authenticateToken(request);
+    const auth = await requireAuth(request, ['doctor']);
     if (auth.error) {
-      return Response.json({ error: auth.error }, { status: auth.status });
-    }
-
-    const { user } = auth;
-    if (user.role !== 'doctor') {
-      return Response.json({ error: 'Access denied' }, { status: 403 });
-    }
-
-    const body = await request.json();
-    const { currentPassword, newPassword } = body;
-
-    if (!currentPassword || !newPassword) {
-      return Response.json({ error: 'Current and new passwords are required' }, { status: 400 });
+      return Response.json(
+        { error: auth.error, code: auth.code, requestId },
+        { status: auth.status, headers: { 'X-Request-Id': requestId } }
+      );
     }
 
     await connectDB();
+    const body = await request.json();
+    await changeUserPassword(auth.user, body, request);
 
-    // Verify current password
-    const isValidPassword = await verifyPassword(currentPassword, user.password);
-    if (!isValidPassword) {
-      return Response.json({ error: 'Current password is incorrect' }, { status: 400 });
-    }
-
-    // Hash new password
-    const hashedNewPassword = await hashPassword(newPassword);
-
-    // Update password
-    await User.findByIdAndUpdate(user._id, {
-      password: hashedNewPassword,
-    });
-
-    return Response.json({
-      message: 'Password changed successfully',
-    });
+    return Response.json(
+      { message: 'Password changed successfully' },
+      { headers: { 'X-Request-Id': requestId } }
+    );
   } catch (error) {
-    console.error('Change password error:', error);
-    return Response.json({ error: 'Internal server error' }, { status: 500 });
+    return handleApiError(error, {
+      request,
+      requestId,
+      route: 'POST /api/auth/doctor/change-password',
+    });
   }
 }

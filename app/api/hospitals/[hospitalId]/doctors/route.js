@@ -1,20 +1,24 @@
 import connectDB from '@/lib/mongodb';
 import User from '@/models/User';
 import Hospital from '@/models/Hospital';
+import { isValidObjectId } from '@/lib/validation';
+import { handleApiError, ValidationError, NotFoundError } from '@/lib/errors';
+import { getRequestId } from '@/lib/logger';
 
 export async function GET(request, { params }) {
+  const requestId = getRequestId(request);
   try {
-    const { hospitalId } = params;
+    const { hospitalId } = await params;
 
-    if (!hospitalId || hospitalId === 'undefined') {
-      return Response.json({ error: 'Hospital ID is required' }, { status: 400 });
+    if (!hospitalId || hospitalId === 'undefined' || !isValidObjectId(hospitalId)) {
+      throw new ValidationError('Valid hospital ID is required');
     }
 
     await connectDB();
 
     const hospital = await Hospital.findById(hospitalId);
     if (!hospital) {
-      return Response.json({ error: 'Hospital not found' }, { status: 404 });
+      throw new NotFoundError('Hospital not found');
     }
 
     const doctors = await User.find({
@@ -44,7 +48,6 @@ export async function GET(request, { params }) {
       doctors: formattedDoctors,
     });
   } catch (error) {
-    console.error('Get hospital doctors error:', error);
-    return Response.json({ error: 'Internal server error' }, { status: 500 });
+    return handleApiError(error, { request, requestId, route: 'GET /api/hospitals/[hospitalId]/doctors' });
   }
 }

@@ -20,13 +20,16 @@ import {
   CheckCircle
 } from 'lucide-react';
 import { toast } from 'sonner';
+import ErrorBoundary from '@/components/error-boundary';
 
 export default function EmergencyQR() {
   const { user } = useAuth();
   const [qrData, setQrData] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [revoking, setRevoking] = useState(false);
   const [expiryOption, setExpiryOption] = useState('24h');
   const [copied, setCopied] = useState(false);
+  const [error, setError] = useState('');
 
   const expiryOptions = [
     { value: '1h', label: '1 Hour' },
@@ -39,6 +42,7 @@ export default function EmergencyQR() {
 
   const generateQR = async () => {
     setLoading(true);
+    setError('');
     try {
       const response = await fetch('/api/auth/patient/emergency-qr', {
         method: 'POST',
@@ -49,17 +53,45 @@ export default function EmergencyQR() {
         body: JSON.stringify({ expiresIn: expiryOption }),
       });
 
+      const data = await response.json();
       if (response.ok) {
-        const data = await response.json();
         setQrData(data);
         toast.success('Emergency QR code generated successfully');
       } else {
-        throw new Error('Failed to generate QR code');
+        throw new Error(data.error || 'Failed to generate QR code');
       }
-    } catch (error) {
-      toast.error('Failed to generate QR code');
+    } catch (err) {
+      setError(err.message || 'Failed to generate QR code');
+      toast.error(err.message || 'Failed to generate QR code');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const revokeQR = async () => {
+    setRevoking(true);
+    setError('');
+    try {
+      const url = qrData?.tokenId
+        ? `/api/auth/patient/emergency-qr?tokenId=${encodeURIComponent(qrData.tokenId)}`
+        : '/api/auth/patient/emergency-qr';
+      const response = await fetch(url, {
+        method: 'DELETE',
+        headers: {
+          'Authorization': `Bearer ${localStorage.getItem('token')}`,
+        },
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.error || 'Failed to revoke QR code');
+      }
+      setQrData(null);
+      toast.success(data.message || 'Emergency QR code revoked');
+    } catch (err) {
+      setError(err.message || 'Failed to revoke QR code');
+      toast.error(err.message || 'Failed to revoke QR code');
+    } finally {
+      setRevoking(false);
     }
   };
 
@@ -138,6 +170,7 @@ export default function EmergencyQR() {
 
   const getExpiryDate = () => {
     if (!qrData) return null;
+    if (qrData.expiresAt) return new Date(qrData.expiresAt);
     return new Date(Date.now() + getExpiryMs(expiryOption));
   };
 
@@ -147,6 +180,10 @@ export default function EmergencyQR() {
   }, []);
 
   return (
+    <ErrorBoundary
+      title="Emergency QR Display Error"
+      description="Could not render your emergency QR code. Try regenerating it."
+    >
     <div className="space-y-6">
       <div>
         <h1 className="text-3xl font-bold">Emergency QR Code</h1>
@@ -267,7 +304,7 @@ export default function EmergencyQR() {
 
               <Button
                 onClick={generateQR}
-                disabled={loading}
+                disabled={loading || revoking}
                 className="w-full"
               >
                 {loading ? (
@@ -277,6 +314,23 @@ export default function EmergencyQR() {
                 )}
                 Generate New QR Code
               </Button>
+
+              {qrData && (
+                <Button
+                  variant="destructive"
+                  onClick={revokeQR}
+                  disabled={loading || revoking}
+                  className="w-full"
+                >
+                  {revoking ? 'Revoking...' : 'Revoke Current QR Code'}
+                </Button>
+              )}
+
+              {error && (
+                <Alert variant="destructive">
+                  <AlertDescription>{error}</AlertDescription>
+                </Alert>
+              )}
             </CardContent>
           </Card>
 
@@ -344,5 +398,6 @@ export default function EmergencyQR() {
         </div>
       </div>
     </div>
+    </ErrorBoundary>
   );
 }

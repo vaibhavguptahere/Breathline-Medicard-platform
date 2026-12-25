@@ -25,24 +25,25 @@ export async function GET(request) {
       // Get recent access logs
       const recentAccess = await AccessLog.find({
         patientId: user._id,
-        createdAt: { $gte: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000) }
+        timestamp: { $gte: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000) }
       }).populate('accessorId', 'profile.firstName profile.lastName profile.specialization')
-        .sort({ createdAt: -1 })
+        .sort({ timestamp: -1 })
         .limit(10);
 
       // Convert access requests to notifications
       accessRequests.forEach(request => {
+        if (!request.doctorId) return;
         notifications.push({
           id: request._id.toString(),
           type: 'access_request',
           title: 'New Access Request',
-          message: `Dr. ${request.doctorId.profile.firstName} ${request.doctorId.profile.lastName} has requested access to your medical records`,
+          message: `Dr. ${request.doctorId.profile?.firstName || ''} ${request.doctorId.profile?.lastName || ''} has requested access to your medical records`,
           timestamp: request.createdAt,
           read: false,
           data: {
-            doctorName: `Dr. ${request.doctorId.profile.firstName} ${request.doctorId.profile.lastName}`,
+            doctorName: `Dr. ${request.doctorId.profile?.firstName || ''} ${request.doctorId.profile?.lastName || ''}`,
             requestId: request._id.toString(),
-            specialization: request.doctorId.profile.specialization,
+            specialization: request.doctorId.profile?.specialization,
             reason: request.reason,
             urgency: request.urgency
           },
@@ -56,13 +57,13 @@ export async function GET(request) {
             id: log._id.toString(),
             type: 'record_accessed',
             title: 'Record Accessed',
-            message: `Dr. ${log.accessorId.profile.firstName} ${log.accessorId.profile.lastName} accessed your medical records`,
-            timestamp: log.createdAt,
+            message: `Dr. ${log.accessorId.profile?.firstName || ''} ${log.accessorId.profile?.lastName || ''} accessed your medical records`,
+            timestamp: log.timestamp,
             read: true,
             data: {
-              doctorName: `Dr. ${log.accessorId.profile.firstName} ${log.accessorId.profile.lastName}`,
+              doctorName: `Dr. ${log.accessorId.profile?.firstName || ''} ${log.accessorId.profile?.lastName || ''}`,
               recordType: 'Medical Records',
-              accessTime: log.createdAt
+              accessTime: log.timestamp
             },
           });
         }
@@ -119,21 +120,22 @@ export async function GET(request) {
       const emergencyAccess = await AccessLog.find({
         accessorId: user._id,
         accessType: { $in: ['emergency-access', 'qr-access'] },
-        createdAt: { $gte: new Date(Date.now() - 24 * 60 * 60 * 1000) }
+        timestamp: { $gte: new Date(Date.now() - 24 * 60 * 60 * 1000) }
       }).populate('patientId', 'profile.firstName profile.lastName')
-        .sort({ createdAt: -1 })
+        .sort({ timestamp: -1 })
         .limit(5);
 
       emergencyAccess.forEach(log => {
+        if (!log.patientId) return;
         notifications.push({
           id: log._id.toString(),
           type: 'emergency_access',
           title: 'Emergency Access Logged',
-          message: `Emergency access to ${log.patientId.profile.firstName} ${log.patientId.profile.lastName}'s records has been logged`,
-          timestamp: log.createdAt,
+          message: `Emergency access to ${log.patientId.profile?.firstName || ''} ${log.patientId.profile?.lastName || ''}'s records has been logged`,
+          timestamp: log.timestamp,
           read: true,
           data: {
-            patientName: `${log.patientId.profile.firstName} ${log.patientId.profile.lastName}`,
+            patientName: `${log.patientId.profile?.firstName || ''} ${log.patientId.profile?.lastName || ''}`,
             accessType: log.accessType,
             location: log.accessReason
           },

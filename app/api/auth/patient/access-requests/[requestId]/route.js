@@ -1,75 +1,77 @@
-import { NextResponse } from "next/server";
-import { authenticateToken } from "@/middleware/auth";
-import AccessRequest from "@/models/AccessRequest";
-import MedicalRecord from "@/models/MedicalRecord";
-import connectDB from "@/lib/mongodb";
+import { NextResponse } from 'next/server';
+import { requireAuth } from '@/middleware/auth';
+import AccessRequest from '@/models/AccessRequest';
+import MedicalRecord from '@/models/MedicalRecord';
+import connectDB from '@/lib/mongodb';
+import { isValidObjectId, ALLOWED_RECORD_CATEGORIES } from '@/lib/validation';
+import { recordAuditEvent } from '@/lib/services/auditService';
+import { handleApiError, AuthorizationError, NotFoundError, ValidationError } from '@/lib/errors';
+import { getRequestId } from '@/lib/logger';
 
 export async function PATCH(request, { params }) {
+  const requestId = getRequestId(request);
   try {
     await connectDB();
 
-    // Authenticate user
-    const auth = await authenticateToken(request);
+    const auth = await requireAuth(request, ['patient']);
     if (auth.error) {
-      return NextResponse.json({ error: auth.error }, { status: auth.status });
-    }
-
-    const { user } = auth;
-
-    if (user.role !== "patient") {
-      return NextResponse.json({ error: "Access denied" }, { status: 403 });
-    }
-
-    // ⭐ FIXED — Correct params destructuring
-    const { requestId } = params;
-
-    // ⭐ FIXED — Correct body parsing
-    const body = await request.json();
-    const { action, responseMessage, durationDays } = body;
-
-    if (!["approve", "deny"].includes(action)) {
-      return NextResponse.json({ error: "Invalid action" }, { status: 400 });
-    }
-
-    // Fetch the access request
-    const accessRequest = await AccessRequest.findById(requestId).populate(
-      "doctorId",
-      "profile.firstName profile.lastName profile.specialization email"
-    );
-
-    if (!accessRequest) {
       return NextResponse.json(
-        { error: "Access request not found" },
-        { status: 404 }
+        { error: auth.error, code: auth.code, requestId },
+        { status: auth.status, headers: { 'X-Request-Id': requestId } }
       );
     }
 
-    // Ensure patient owns this request
-    if (accessRequest.patientId.toString() !== user._id.toString()) {
-      return NextResponse.json({ error: "Access denied" }, { status: 403 });
+    const { user } = auth;
+    const { requestId: accessRequestId } = await params;
+
+    if (!isValidObjectId(accessRequestId)) {
+      throw new ValidationError('Invalid access request ID');
     }
 
-    // Update status
-    const status = action === "approve" ? "approved" : "denied";
+    const body = await request.json();
+    const { action, responseMessage, durationDays } = body;
+
+    if (!['approve', 'deny'].includes(action)) {
+      throw new ValidationError('Invalid action');
+    }
+
+    const accessRequest = await AccessRequest.findById(accessRequestId).populate(
+      'doctorId',
+      'profile.firstName profile.lastName profile.specialization email'
+    );
+
+    if (!accessRequest) {
+      throw new NotFoundError('Access request not found');
+    }
+
+    if (accessRequest.patientId.toString() !== user._id.toString()) {
+      await recordAuditEvent({
+        action: 'UNAUTHORIZED_ACCESS_ATTEMPT',
+        actorId: user._id,
+        actorRole: 'patient',
+        targetType: 'access_request',
+        targetId: accessRequest._id,
+        description: 'Patient attempted to respond to another patient access request',
+        severity: 'high',
+        status: 'failure',
+        request,
+      });
+      throw new AuthorizationError('Access denied');
+    }
+
+    const status = action === 'approve' ? 'approved' : 'denied';
     accessRequest.status = status;
-    accessRequest.responseMessage = responseMessage || "";
+    accessRequest.responseMessage = typeof responseMessage === 'string' ? responseMessage.slice(0, 500) : '';
     accessRequest.respondedAt = new Date();
 
-    // If approved, grant access
-    if (action === "approve") {
-      const days = durationDays || 30;
+    if (action === 'approve') {
+      const parsedDays = Number.parseInt(durationDays, 10);
+      const days = Number.isFinite(parsedDays) && parsedDays > 0 && parsedDays <= 365 ? parsedDays : 30;
       const expiresAt = new Date(Date.now() + days * 24 * 60 * 60 * 1000);
       accessRequest.expiresAt = expiresAt;
 
-      const recordCategories = accessRequest.recordCategories.includes("all")
-        ? [
-            "general",
-            "lab-results",
-            "prescription",
-            "imaging",
-            "emergency",
-            "consultation",
-          ]
+      const recordCategories = accessRequest.recordCategories.includes('all')
+        ? ALLOWED_RECORD_CATEGORIES
         : accessRequest.recordCategories;
 
       await MedicalRecord.updateMany(
@@ -93,18 +95,38 @@ export async function PATCH(request, { params }) {
 
     await accessRequest.save();
 
-    return NextResponse.json({
-      message:
-        status === "approved"
-          ? "Access request approved successfully"
-          : "Access request denied successfully",
-      request: accessRequest,
+    await recordAuditEvent({
+      action: action === 'approve' ? 'PATIENT_ACCESS_REQUEST_APPROVED' : 'PATIENT_ACCESS_REQUEST_REJECTED',
+      actorId: user._id,
+      actorRole: 'patient',
+      targetType: 'access_request',
+      targetId: accessRequest._id,
+      description: `Patient ${status} doctor access request`,
+      details: {
+        doctorId: String(accessRequest.doctorId._id),
+        accessLevel: accessRequest.accessLevel,
+        status,
+      },
+      severity: 'medium',
+      status: 'success',
+      request,
     });
-  } catch (error) {
-    console.error("Update access request error:", error);
+
     return NextResponse.json(
-      { error: "Internal server error" },
-      { status: 500 }
+      {
+        message:
+          status === 'approved'
+            ? 'Access request approved successfully'
+            : 'Access request denied successfully',
+        request: accessRequest,
+      },
+      { headers: { 'X-Request-Id': requestId } }
     );
+  } catch (error) {
+    return handleApiError(error, {
+      request,
+      requestId,
+      route: 'PATCH /api/auth/patient/access-requests/[requestId]',
+    });
   }
 }

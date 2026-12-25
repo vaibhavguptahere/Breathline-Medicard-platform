@@ -1,5 +1,7 @@
 import HospitalVerificationCache from '@/models/HospitalVerificationCache';
 import connectDB from '@/lib/mongodb';
+import { withRetry } from '@/lib/retry';
+import { verificationLimiter, enforceRateLimit } from '@/lib/rateLimit';
 
 const ABDM_API_URL = process.env.ABDM_API_URL || 'https://api.ndhm.gov.in';
 const ABDM_API_KEY = process.env.ABDM_API_KEY;
@@ -10,16 +12,20 @@ async function verifyWithAbdmApi(hospitalId) {
   }
 
   try {
-    const response = await fetch(
-      `${ABDM_API_URL}/health-facility/search?facility-id=${encodeURIComponent(hospitalId)}`,
-      {
-        method: 'GET',
-        headers: {
-          'Authorization': `Bearer ${ABDM_API_KEY}`,
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-        },
-        timeout: 10000,
-      }
+    const response = await withRetry(
+      () =>
+        fetch(
+          `${ABDM_API_URL}/health-facility/search?facility-id=${encodeURIComponent(hospitalId)}`,
+          {
+            method: 'GET',
+            headers: {
+              'Authorization': `Bearer ${ABDM_API_KEY}`,
+              'User-Agent': 'Breathline-Verification/1.0',
+            },
+            signal: AbortSignal.timeout(10000),
+          }
+        ),
+      { retries: 1, baseDelayMs: 300 }
     );
 
     if (!response.ok) {
@@ -102,6 +108,9 @@ async function saveVerificationToCache(hospitalId, verificationData, source) {
 }
 
 export async function POST(request) {
+  const rateLimitResponse = enforceRateLimit(request, verificationLimiter, 'verify-hospital');
+  if (rateLimitResponse) return rateLimitResponse;
+
   try {
     const { hospitalId } = await request.json();
 

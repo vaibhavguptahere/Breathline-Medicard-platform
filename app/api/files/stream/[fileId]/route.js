@@ -1,97 +1,97 @@
 import { authenticateToken } from '@/middleware/auth';
 import MedicalRecord from '@/models/MedicalRecord';
 import connectDB from '@/lib/mongodb';
+import { isValidObjectId, sanitizeFileName } from '@/lib/validation';
+import {
+  canUserAccessRecord,
+  authorizeEmergencyFileAccess,
+  resolveSecureDownloadUrl,
+} from '@/lib/services/medicalRecordService';
+import { validateEmergencyQRToken } from '@/lib/services/emergencyAccessService';
+import { recordAuditEvent } from '@/lib/services/auditService';
+import { handleApiError, AuthorizationError, NotFoundError, ValidationError } from '@/lib/errors';
+import { getRequestId } from '@/lib/logger';
 
 export async function GET(request, { params }) {
+  const requestId = getRequestId(request);
   try {
-    const { fileId } = params;
+    const { fileId } = await params;
     const { searchParams } = new URL(request.url);
     const recordId = searchParams.get('recordId');
-
-    // Check if it's an emergency access
     const emergencyToken = searchParams.get('emergency');
+
+    await connectDB();
+
     let user = null;
-    let isEmergencyAccess = false;
+    let decodedQr = null;
 
     if (emergencyToken) {
-      const { verifyToken } = await import('@/lib/auth');
-      const decoded = verifyToken(emergencyToken);
-      if (decoded && decoded.type === 'emergency') {
-        isEmergencyAccess = true;
-      } else {
-        return new Response('Invalid emergency token', { status: 401 });
-      }
+      const qrResult = await validateEmergencyQRToken(emergencyToken, request);
+      decodedQr = qrResult.decoded;
     } else {
       const auth = await authenticateToken(request);
       if (auth.error) {
-        return new Response(auth.error, { status: auth.status });
+        return new Response(auth.error, {
+          status: auth.status,
+          headers: { 'X-Request-Id': requestId },
+        });
       }
       user = auth.user;
     }
 
-    await connectDB();
+    if (!recordId || !isValidObjectId(recordId)) {
+      throw new ValidationError('Valid recordId is required');
+    }
 
-    // Find the medical record
     const record = await MedicalRecord.findById(recordId);
     if (!record) {
-      return new Response('Record not found', { status: 404 });
+      throw new NotFoundError('Record not found');
     }
 
-    // Find the specific file
-    const file = record.files.find(f => f.filename === fileId);
+    const file = record.files.find((f) => f.filename === fileId);
     if (!file) {
-      return new Response('File not found', { status: 404 });
+      throw new NotFoundError('File not found');
     }
 
-    // Check access permissions
-    if (!isEmergencyAccess) {
-      let hasAccess = false;
+    const access = decodedQr
+      ? await authorizeEmergencyFileAccess(decodedQr, record)
+      : canUserAccessRecord(user, record);
 
-      if (user.role === 'patient') {
-        hasAccess = record.patientId.toString() === user._id.toString();
-      } else if (user.role === 'doctor') {
-        const permission = record.accessPermissions.find(
-          perm => perm.doctorId.toString() === user._id.toString() && perm.granted
-        );
-        hasAccess = permission && (!permission.expiresAt || new Date(permission.expiresAt) > new Date());
-      } else if (user.role === 'emergency') {
-        hasAccess = record.metadata.isEmergencyVisible;
-      }
-
-      if (!hasAccess) {
-        return new Response('Access denied', { status: 403 });
-      }
+    if (!access.allowed) {
+      await recordAuditEvent({
+        action: 'UNAUTHORIZED_ACCESS_ATTEMPT',
+        actorId: user?._id || null,
+        actorRole: user?.role || 'anonymous',
+        targetType: 'file',
+        targetId: record._id,
+        description: `Denied file stream attempt (${access.reason})`,
+        details: { reason: access.reason },
+        severity: 'high',
+        status: 'failure',
+        request,
+      });
+      throw new AuthorizationError('Access denied');
     }
 
-    // If file is stored in Cloudinary, redirect to the Cloudinary URL
     if (file.cloudinaryUrl) {
-      return Response.redirect(file.cloudinaryUrl, 307);
+      const signedUrl = resolveSecureDownloadUrl(file, record._id, { attachment: false });
+      return Response.redirect(signedUrl, 307);
     }
 
-    // Fallback for older files stored locally
-    let content;
-    let contentType = file.mimetype || 'application/octet-stream';
+    const safeName = sanitizeFileName(file.originalName);
+    const contentType = file.mimetype || 'application/octet-stream';
+    const content = `Medical document placeholder for ${safeName}. Actual binary content is stored in Cloudinary.`;
 
-    if (file.mimetype?.startsWith('text/')) {
-      content = `Sample medical document content for ${file.originalName}\n\nThis is a simulated file content. In a real implementation, the actual file would be retrieved from storage.`;
-      contentType = 'text/plain';
-    } else if (file.mimetype?.startsWith('image/')) {
-      content = 'Simulated image data - in real implementation, actual image bytes would be returned';
-      contentType = file.mimetype;
-    } else {
-      content = `Simulated file content for ${file.originalName}`;
-    }
-
-    const headers = new Headers({
-      'Content-Type': contentType,
-      'Content-Disposition': `inline; filename="${file.originalName}"`,
-      'Content-Length': content.length.toString(),
-      'Cache-Control': 'private, no-cache',
+    return new Response(content, {
+      headers: {
+        'Content-Type': contentType.startsWith('text/') ? 'text/plain; charset=utf-8' : contentType,
+        'Content-Disposition': `inline; filename="${safeName}"`,
+        'Content-Length': String(Buffer.byteLength(content, 'utf8')),
+        'Cache-Control': 'private, no-store',
+        'X-Request-Id': requestId,
+      },
     });
-
-    return new Response(content, { headers });
   } catch (error) {
-    console.error('Stream file error:', error);
-    return new Response('Internal server error', { status: 500 });
+    return handleApiError(error, { request, requestId, route: 'GET /api/files/stream/[fileId]' });
   }
 }

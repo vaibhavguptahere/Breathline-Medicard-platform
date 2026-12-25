@@ -104,7 +104,10 @@ export async function GET(request) {
     });
 
     return Response.json({
-      verificationStats,
+      verificationStats: {
+        ...verificationStats,
+        verifiedThisMonth: verificationsThisMonth,
+      },
       accessRequestStats,
       pendingVerifications: pendingVerifications.map(v => ({
         _id: v._id,
@@ -150,10 +153,6 @@ export async function GET(request) {
         timestamp: log.timestamp,
         severity: log.severity,
       })),
-      verificationStats: {
-        ...verificationStats,
-        verifiedThisMonth: verificationsThisMonth,
-      },
     });
   } catch (error) {
     console.error('Dashboard stats error:', error);

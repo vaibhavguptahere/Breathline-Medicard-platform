@@ -28,12 +28,14 @@ import {
   File
 } from 'lucide-react';
 import { toast } from 'sonner';
+import ErrorBoundary from '@/components/error-boundary';
 
 export default function EmergencyScanner() {
   const { user } = useAuth();
   const [qrCode, setQrCode] = useState('');
   const [patientData, setPatientData] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [scanError, setScanError] = useState('');
   const [scanHistory, setScanHistory] = useState([]);
   const [isScanning, setIsScanning] = useState(false);
   const [viewingFile, setViewingFile] = useState(null);
@@ -64,6 +66,7 @@ export default function EmergencyScanner() {
     if (!qrCode.trim()) return;
 
     setLoading(true);
+    setScanError('');
     try {
       const response = await fetch('/api/auth/emergency/access', {
         method: 'POST',
@@ -71,7 +74,7 @@ export default function EmergencyScanner() {
           'Authorization': `Bearer ${localStorage.getItem('token')}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ qrToken: qrCode }),
+        body: JSON.stringify({ qrToken: qrCode.trim() }),
       });
 
       const data = await response.json();
@@ -81,7 +84,7 @@ export default function EmergencyScanner() {
       }
 
       setPatientData(data.patient);
-      
+
       // Add to scan history
       const newScan = {
         id: Date.now(),
@@ -90,10 +93,11 @@ export default function EmergencyScanner() {
         accessId: data.accessId,
       };
       setScanHistory(prev => [newScan, ...prev.slice(0, 4)]);
-      
+
       toast.success('Patient data accessed successfully');
       setQrCode('');
     } catch (error) {
+      setScanError(error.message || 'Failed to verify emergency QR code.');
       toast.error(error.message);
     } finally {
       setLoading(false);
@@ -159,6 +163,10 @@ export default function EmergencyScanner() {
   };
 
   return (
+    <ErrorBoundary
+      title="QR Scanner Error"
+      description="The emergency QR scanner encountered an unexpected error. Please try again."
+    >
     <div className="space-y-6">
       <div>
         <h1 className="text-3xl font-bold">Emergency QR Scanner</h1>
@@ -190,6 +198,12 @@ export default function EmergencyScanner() {
                   required
                 />
               </div>
+
+              {scanError && (
+                <Alert variant="destructive">
+                  <AlertDescription>{scanError}</AlertDescription>
+                </Alert>
+              )}
 
               <div className="flex space-x-2">
                 <Button
@@ -552,5 +566,6 @@ export default function EmergencyScanner() {
         </CardContent>
       </Card>
     </div>
+    </ErrorBoundary>
   );
 }

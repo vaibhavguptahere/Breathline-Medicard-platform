@@ -9,6 +9,7 @@ import { Alert, AlertDescription } from '@/components/ui/alert';
 import { AlertTriangle, QrCode, Scan, Shield, User, FileText, HeartPulse } from 'lucide-react';
 import Link from 'next/link';
 import { ThemeToggle } from '@/components/ui/theme-toggle';
+import ErrorBoundary from '@/components/error-boundary';
 export default function EmergencyAccess() {
   const [qrCode, setQrCode] = useState('');
   const [patientData, setPatientData] = useState(null);
@@ -24,12 +25,12 @@ export default function EmergencyAccess() {
     setPatientData(null);
 
     try {
-      const response = await fetch('/api/emergency/access', {
+      const response = await fetch('/api/auth/emergency/access', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ qrToken: qrCode }),
+        body: JSON.stringify({ qrToken: qrCode.trim() }),
       });
 
       const data = await response.json();
@@ -40,13 +41,17 @@ export default function EmergencyAccess() {
 
       setPatientData(data.patient);
     } catch (err) {
-      setError(err.message);
+      setError(err.message || 'Unable to verify emergency QR code. Please check the code and try again.');
     } finally {
       setLoading(false);
     }
   };
 
   return (
+    <ErrorBoundary
+      title="Emergency Portal Error"
+      description="Unable to display the emergency QR portal. Please refresh or try again."
+    >
     <div className="min-h-screen bg-gradient-to-br from-red-50 to-orange-50 dark:from-gray-900 dark:to-gray-800 p-4">
       <div className="container mx-auto max-w-4xl">
         {/* Header */}
@@ -246,5 +251,6 @@ export default function EmergencyAccess() {
         </div>
       </div>
     </div>
+    </ErrorBoundary>
   );
 }

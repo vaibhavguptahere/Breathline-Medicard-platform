@@ -1,77 +1,81 @@
-import { authenticateToken } from '@/middleware/auth';
+import { requireAuth } from '@/middleware/auth';
 import MedicalRecord from '@/models/MedicalRecord';
-import AccessLog from '@/models/AccessLog';
 import connectDB from '@/lib/mongodb';
+import { isValidObjectId } from '@/lib/validation';
+import {
+  resolveSecureDownloadUrl,
+  logMedicalRecordAccess,
+} from '@/lib/services/medicalRecordService';
+import { handleApiError, NotFoundError, ValidationError } from '@/lib/errors';
+import { getRequestId } from '@/lib/logger';
 
 export async function GET(request, { params }) {
+  const requestId = getRequestId(request);
   try {
-    const auth = await authenticateToken(request);
+    const auth = await requireAuth(request, ['patient']);
     if (auth.error) {
-      return Response.json({ error: auth.error }, { status: auth.status });
+      return Response.json(
+        { error: auth.error, code: auth.code, requestId },
+        { status: auth.status, headers: { 'X-Request-Id': requestId } }
+      );
     }
 
     const { user } = auth;
-    if (user.role !== 'patient') {
-      return Response.json({ error: 'Access denied' }, { status: 403 });
-    }
-
     const { recordId } = await params;
     const { searchParams } = new URL(request.url);
-    const fileIndex = parseInt(searchParams.get('fileIndex')) || 0;
+    const fileIndex = Number.parseInt(searchParams.get('fileIndex'), 10) || 0;
+
+    if (!isValidObjectId(recordId)) {
+      throw new ValidationError('Invalid record ID');
+    }
 
     await connectDB();
 
-    // Get the record and verify ownership
     const record = await MedicalRecord.findOne({
       _id: recordId,
       patientId: user._id,
     });
 
     if (!record) {
-      return Response.json({ error: 'Record not found' }, { status: 404 });
+      throw new NotFoundError('Record not found');
     }
 
-    // Get the file to download
-    if (!record.files || !record.files[fileIndex]) {
-      return Response.json({ error: 'File not found' }, { status: 404 });
+    if (!record.files || fileIndex < 0 || !record.files[fileIndex]) {
+      throw new NotFoundError('File not found');
     }
 
     const file = record.files[fileIndex];
 
-    // Log the download access
-    const clientIp = request.headers.get('x-forwarded-for') || 
-                    request.headers.get('x-real-ip') || 
-                    'unknown';
-    const userAgent = request.headers.get('user-agent') || 'unknown';
-
-    const accessLog = new AccessLog({
-      patientId: user._id,
-      accessorId: user._id,
-      recordId,
+    await logMedicalRecordAccess({
+      user,
+      record,
+      action: 'MEDICAL_RECORD_FILE_DOWNLOADED',
       accessType: 'download',
-      accessReason: `Patient downloading own file: ${file.originalName}`,
-      ipAddress: clientIp,
-      userAgent: userAgent,
+      reason: `Patient downloading own file: ${file.originalName}`,
+      request,
     });
 
-    await accessLog.save();
+    const downloadUrl = resolveSecureDownloadUrl(file, record._id, { attachment: true });
 
-    // Return file information with Cloudinary URL if available
-    const downloadUrl = file.cloudinaryUrl || `/api/files/stream/${file.filename}?recordId=${recordId}`;
-
-    return Response.json({
-      message: 'File download initiated',
-      file: {
-        name: file.originalName,
-        size: file.size,
-        type: file.mimetype,
-        downloadUrl: downloadUrl,
-        cloudinaryUrl: file.cloudinaryUrl || null,
-        encrypted: file.encrypted || false,
+    return Response.json(
+      {
+        message: 'File download initiated',
+        file: {
+          name: file.originalName,
+          size: file.size,
+          type: file.mimetype,
+          downloadUrl,
+          cloudinaryUrl: file.cloudinaryUrl ? downloadUrl : null,
+          encrypted: file.encrypted || false,
+        },
       },
-    });
+      { headers: { 'Cache-Control': 'no-store', 'X-Request-Id': requestId } }
+    );
   } catch (error) {
-    console.error('Download file error:', error);
-    return Response.json({ error: 'Internal server error' }, { status: 500 });
+    return handleApiError(error, {
+      request,
+      requestId,
+      route: 'GET /api/auth/patient/records/[recordId]/download',
+    });
   }
 }

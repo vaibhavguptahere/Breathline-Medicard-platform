@@ -1,7 +1,10 @@
 import { authenticateToken } from '@/middleware/auth';
 import AuditLog from '@/models/AuditLog';
-import User from '@/models/User';
 import connectDB from '@/lib/mongodb';
+import { validatePagination } from '@/lib/validation';
+import { handleApiError } from '@/lib/errors';
+import { getRequestId } from '@/lib/logger';
+import { recordAuditEvent } from '@/lib/services/auditService';
 
 async function checkAdminAccess(auth) {
   if (auth.error) {
@@ -17,11 +20,27 @@ async function checkAdminAccess(auth) {
 }
 
 export async function GET(request) {
+  const requestId = getRequestId(request);
   try {
     const auth = await authenticateToken(request);
     const adminCheck = await checkAdminAccess(auth);
     if (adminCheck.error) {
-      return Response.json({ error: adminCheck.error }, { status: adminCheck.status });
+      if (!auth.error && auth.user) {
+        await recordAuditEvent({
+          action: 'UNAUTHORIZED_ACCESS_ATTEMPT',
+          actorId: auth.user._id,
+          actorRole: auth.user.role,
+          targetType: 'admin',
+          description: 'Non-admin user attempted to view audit logs',
+          severity: 'high',
+          status: 'failure',
+          request,
+        });
+      }
+      return Response.json(
+        { error: adminCheck.error, requestId },
+        { status: adminCheck.status, headers: { 'X-Request-Id': requestId } }
+      );
     }
 
     const { searchParams } = new URL(request.url);
@@ -31,8 +50,7 @@ export async function GET(request) {
     const severity = searchParams.get('severity');
     const startDate = searchParams.get('startDate');
     const endDate = searchParams.get('endDate');
-    const page = parseInt(searchParams.get('page')) || 1;
-    const limit = parseInt(searchParams.get('limit')) || 50;
+    const { page, limit, skip } = validatePagination(searchParams, { defaultLimit: 50, maxLimit: 200 });
 
     await connectDB();
 
@@ -45,55 +63,61 @@ export async function GET(request) {
     if (startDate || endDate) {
       query.timestamp = {};
       if (startDate) {
-        query.timestamp.$gte = new Date(startDate);
+        const start = new Date(startDate);
+        if (!Number.isNaN(start.getTime())) query.timestamp.$gte = start;
       }
       if (endDate) {
         const end = new Date(endDate);
-        end.setHours(23, 59, 59, 999);
-        query.timestamp.$lte = end;
+        if (!Number.isNaN(end.getTime())) {
+          end.setHours(23, 59, 59, 999);
+          query.timestamp.$lte = end;
+        }
       }
     }
 
-    const logs = await AuditLog.find(query)
-      .populate('actorId', 'email profile.firstName profile.lastName profile.specialization')
-      .populate('targetId')
-      .sort({ timestamp: -1 })
-      .skip((page - 1) * limit)
-      .limit(limit);
+    const [logs, total] = await Promise.all([
+      AuditLog.find(query)
+        .populate('actorId', 'email profile.firstName profile.lastName profile.specialization')
+        .sort({ timestamp: -1 })
+        .skip(skip)
+        .limit(limit),
+      AuditLog.countDocuments(query),
+    ]);
 
-    const total = await AuditLog.countDocuments(query);
-
-    return Response.json({
-      logs: logs.map(log => ({
-        _id: log._id,
-        action: log.action,
-        actor: {
-          _id: log.actorId?._id,
-          email: log.actorId?.email,
-          name: log.actorId
-            ? `${log.actorId.profile?.firstName} ${log.actorId.profile?.lastName}`
-            : 'System',
+    return Response.json(
+      {
+        logs: logs.map((log) => ({
+          _id: log._id,
+          action: log.action,
+          actor: {
+            _id: log.actorId?._id,
+            email: log.actorId?.email,
+            name: log.actorId
+              ? `${log.actorId.profile?.firstName || ''} ${log.actorId.profile?.lastName || ''}`.trim()
+              : 'System',
+          },
+          actorRole: log.actorRole,
+          targetType: log.targetType,
+          targetId: log.targetId,
+          description: log.description,
+          severity: log.severity,
+          status: log.status,
+          ipAddress: log.ipAddress,
+          requestId: log.requestId,
+          timestamp: log.timestamp,
+          details: log.details,
+        })),
+        pagination: {
+          page,
+          limit,
+          total,
+          pages: Math.ceil(total / limit),
         },
-        actorRole: log.actorRole,
-        targetType: log.targetType,
-        targetId: log.targetId?._id,
-        description: log.description,
-        severity: log.severity,
-        status: log.status,
-        ipAddress: log.ipAddress,
-        timestamp: log.timestamp,
-        details: log.details,
-      })),
-      pagination: {
-        page,
-        limit,
-        total,
-        pages: Math.ceil(total / limit),
       },
-    });
+      { headers: { 'Cache-Control': 'no-store', 'X-Request-Id': requestId } }
+    );
   } catch (error) {
-    console.error('Get audit logs error:', error);
-    return Response.json({ error: 'Internal server error' }, { status: 500 });
+    return handleApiError(error, { request, requestId, route: 'GET /api/admin/audit-logs' });
   }
 }
 

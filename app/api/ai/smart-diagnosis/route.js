@@ -3,6 +3,9 @@ import MedicalRecord from '@/models/MedicalRecord';
 import User from '@/models/User';
 import AccessLog from '@/models/AccessLog';
 import connectDB from '@/lib/mongodb';
+import { isValidObjectId } from '@/lib/validation';
+import { canUserAccessRecord } from '@/lib/services/medicalRecordService';
+import { handleApiError } from '@/lib/errors';
 
 export async function POST(request) {
   try {
@@ -12,38 +15,45 @@ export async function POST(request) {
     }
 
     const { user } = auth;
+    if (!['patient', 'doctor'].includes(user.role)) {
+      return Response.json({ error: 'Access denied' }, { status: 403 });
+    }
+
     const body = await request.json();
     const { symptoms, patientHistory, vitalSigns, labResults, patientInfo, patientId } = body;
 
     await connectDB();
 
     let targetPatientId = patientId;
-    
-    // If user is a patient, use their own ID
+
     if (user.role === 'patient') {
       targetPatientId = user._id;
-    }
-    
-    // If user is a doctor, verify they have access to the patient
-    if (user.role === 'doctor' && patientId) {
-      const hasAccess = await MedicalRecord.findOne({
+    } else if (user.role === 'doctor') {
+      if (!patientId || !isValidObjectId(String(patientId))) {
+        return Response.json({ error: 'Valid patient ID is required' }, { status: 400 });
+      }
+      const candidateRecords = await MedicalRecord.find({
         patientId: targetPatientId,
         'accessPermissions.doctorId': user._id,
         'accessPermissions.granted': true,
       });
-      
-      if (!hasAccess) {
+      const hasActiveAccess = candidateRecords.some(
+        (rec) => canUserAccessRecord(user, rec).allowed
+      );
+      if (!hasActiveAccess) {
         return Response.json({ error: 'Access denied to patient records' }, { status: 403 });
       }
     }
 
-    // Get patient information and medical records
     const patient = await User.findById(targetPatientId).select('profile email');
     if (!patient) {
       return Response.json({ error: 'Patient not found' }, { status: 404 });
     }
 
-    const records = await MedicalRecord.find({ patientId: targetPatientId })
+    const recordQuery = user.role === 'doctor'
+      ? { patientId: targetPatientId, 'accessPermissions.doctorId': user._id, 'accessPermissions.granted': true }
+      : { patientId: targetPatientId };
+    const records = await MedicalRecord.find(recordQuery)
       .populate('metadata.doctorId', 'profile.firstName profile.lastName profile.specialization')
       .sort({ createdAt: -1 });
 

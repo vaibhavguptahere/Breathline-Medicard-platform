@@ -1,27 +1,37 @@
-import { authenticateToken } from '@/middleware/auth';
+import { requireAuth } from '@/middleware/auth';
 import MedicalRecord from '@/models/MedicalRecord';
-import AccessLog from '@/models/AccessLog';
 import connectDB from '@/lib/mongodb';
+import { isValidObjectId } from '@/lib/validation';
+import {
+  canUserAccessRecord,
+  resolveSecureDownloadUrl,
+  logMedicalRecordAccess,
+} from '@/lib/services/medicalRecordService';
+import { handleApiError, AuthorizationError, NotFoundError, ValidationError } from '@/lib/errors';
+import { getRequestId } from '@/lib/logger';
 
 export async function GET(request, { params }) {
+  const requestId = getRequestId(request);
   try {
-    const auth = await authenticateToken(request);
+    const auth = await requireAuth(request, ['doctor']);
     if (auth.error) {
-      return Response.json({ error: auth.error }, { status: auth.status });
+      return Response.json(
+        { error: auth.error, code: auth.code, requestId },
+        { status: auth.status, headers: { 'X-Request-Id': requestId } }
+      );
     }
 
     const { user } = auth;
-    if (user.role !== 'doctor') {
-      return Response.json({ error: 'Access denied' }, { status: 403 });
-    }
-
-    const { patientId, recordId } = params;
+    const { patientId, recordId } = await params;
     const { searchParams } = new URL(request.url);
-    const fileIndex = parseInt(searchParams.get('fileIndex')) || 0;
+    const fileIndex = Number.parseInt(searchParams.get('fileIndex'), 10) || 0;
+
+    if (!isValidObjectId(patientId) || !isValidObjectId(recordId)) {
+      throw new ValidationError('Invalid patient or record ID');
+    }
 
     await connectDB();
 
-    // Get the specific record and verify access
     const record = await MedicalRecord.findOne({
       _id: recordId,
       patientId,
@@ -30,63 +40,53 @@ export async function GET(request, { params }) {
     });
 
     if (!record) {
-      return Response.json({ error: 'Record not found or access denied' }, { status: 404 });
+      throw new NotFoundError('Record not found or access denied');
     }
 
-    // Verify access hasn't expired
-    const doctorPermission = record.accessPermissions.find(
-      perm => perm.doctorId.toString() === user._id.toString() && perm.granted
-    );
-
-    if (doctorPermission?.expiresAt && new Date(doctorPermission.expiresAt) < new Date()) {
-      return Response.json({ error: 'Access has expired' }, { status: 403 });
+    const access = canUserAccessRecord(user, record, { requireDownload: true });
+    if (!access.allowed) {
+      const messages = {
+        permission_expired: 'Access has expired',
+        download_not_permitted: 'Download not permitted with read-only access',
+      };
+      throw new AuthorizationError(messages[access.reason] || 'Access denied');
     }
 
-    // Check if doctor has download permissions
-    if (doctorPermission?.accessLevel === 'read') {
-      return Response.json({ error: 'Download not permitted with read-only access' }, { status: 403 });
-    }
-
-    // Get the file to download
-    if (!record.files || !record.files[fileIndex]) {
-      return Response.json({ error: 'File not found' }, { status: 404 });
+    if (!record.files || fileIndex < 0 || !record.files[fileIndex]) {
+      throw new NotFoundError('File not found');
     }
 
     const file = record.files[fileIndex];
 
-    // Log the download access
-    const clientIp = request.headers.get('x-forwarded-for') || 
-                    request.headers.get('x-real-ip') || 
-                    'unknown';
-    const userAgent = request.headers.get('user-agent') || 'unknown';
-
-    const accessLog = new AccessLog({
-      patientId,
-      accessorId: user._id,
-      recordId,
+    await logMedicalRecordAccess({
+      user,
+      record,
+      action: 'MEDICAL_RECORD_FILE_DOWNLOADED',
       accessType: 'download',
-      accessReason: `Doctor downloading file: ${file.originalName}`,
-      ipAddress: clientIp,
-      userAgent: userAgent,
+      reason: `Doctor downloading file: ${file.originalName}`,
+      request,
     });
 
-    await accessLog.save();
+    const downloadUrl = resolveSecureDownloadUrl(file, record._id, { attachment: true });
 
-    // Return file information with Cloudinary URL if available
-    const downloadUrl = file.cloudinaryUrl || `/api/files/stream/${file.filename}?recordId=${recordId}`;
-
-    return Response.json({
-      message: 'File download initiated',
-      file: {
-        name: file.originalName,
-        size: file.size,
-        type: file.mimetype,
-        downloadUrl: downloadUrl,
-        cloudinaryUrl: file.cloudinaryUrl || null,
+    return Response.json(
+      {
+        message: 'File download initiated',
+        file: {
+          name: file.originalName,
+          size: file.size,
+          type: file.mimetype,
+          downloadUrl,
+          cloudinaryUrl: file.cloudinaryUrl ? downloadUrl : null,
+        },
       },
-    });
+      { headers: { 'Cache-Control': 'no-store', 'X-Request-Id': requestId } }
+    );
   } catch (error) {
-    console.error('Download file error:', error);
-    return Response.json({ error: 'Internal server error' }, { status: 500 });
+    return handleApiError(error, {
+      request,
+      requestId,
+      route: 'GET /api/auth/doctor/patient-records/[patientId]/[recordId]/download',
+    });
   }
 }

@@ -3,11 +3,10 @@ import MedicalRecord from '@/models/MedicalRecord';
 import User from '@/models/User';
 import AccessLog from '@/models/AccessLog';
 import connectDB from '@/lib/mongodb';
-
-// Rate limiting storage (in production, use Redis or database)
-const rateLimitStore = new Map();
-const DAILY_LIMIT = 50; // 50 requests per day per user
-const RESET_HOUR = 0; // Reset at midnight
+import { aiDailyLimiter } from '@/lib/rateLimit';
+import { isValidObjectId } from '@/lib/validation';
+import { canUserAccessRecord } from '@/lib/services/medicalRecordService';
+import { handleApiError } from '@/lib/errors';
 
 export async function POST(request) {
   try {
@@ -20,61 +19,67 @@ export async function POST(request) {
     const body = await request.json();
     const { message, context, patientId } = body;
 
-    // Check rate limit
-    const rateLimitCheck = checkRateLimit(user._id);
+    if (!message || typeof message !== 'string' || !message.trim()) {
+      return Response.json({ error: 'Message is required' }, { status: 400 });
+    }
+
+    // Check shared daily rate limit
+    const rateLimitCheck = aiDailyLimiter.check(String(user._id));
     if (!rateLimitCheck.allowed) {
-      return Response.json({ 
-        error: `Daily limit exceeded. ${rateLimitCheck.remaining} requests remaining. Resets at midnight.`,
+      return Response.json({
+        error: `Daily limit exceeded. ${rateLimitCheck.remaining} requests remaining. Resets in ${rateLimitCheck.retryAfterSeconds}s.`,
         rateLimitExceeded: true,
         remaining: rateLimitCheck.remaining,
-        resetTime: rateLimitCheck.resetTime
-      }, { status: 429 });
+        resetTime: rateLimitCheck.resetAt,
+      }, { status: 429, headers: { 'Retry-After': String(rateLimitCheck.retryAfterSeconds) } });
     }
 
     await connectDB();
 
-    let targetPatientId = patientId;
-    
-    // If user is a patient, use their own ID
+    let targetPatientId = null;
+
     if (user.role === 'patient') {
       targetPatientId = user._id;
-    }
-    
-    // If user is a doctor, verify they have access to the patient
-    if (user.role === 'doctor' && patientId) {
-      const hasAccess = await MedicalRecord.findOne({
-        patientId: targetPatientId,
+    } else if (user.role === 'doctor' && patientId) {
+      if (!isValidObjectId(String(patientId))) {
+        return Response.json({ error: 'Invalid patient ID' }, { status: 400 });
+      }
+      const candidateRecords = await MedicalRecord.find({
+        patientId,
         'accessPermissions.doctorId': user._id,
         'accessPermissions.granted': true,
       });
-      
-      if (!hasAccess) {
+      const hasActiveAccess = candidateRecords.some(
+        (rec) => canUserAccessRecord(user, rec).allowed
+      );
+      if (!hasActiveAccess) {
         return Response.json({ error: 'Access denied to patient records' }, { status: 403 });
       }
+      targetPatientId = patientId;
+    } else if (patientId) {
+      return Response.json({ error: 'Access denied to patient records' }, { status: 403 });
     }
 
     // Get patient context if available
     let patientContext = null;
     if (targetPatientId) {
       const patient = await User.findById(targetPatientId).select('profile email');
-      const records = await MedicalRecord.find({ patientId: targetPatientId })
+      const recordQuery = user.role === 'doctor'
+        ? { patientId: targetPatientId, 'accessPermissions.doctorId': user._id, 'accessPermissions.granted': true }
+        : { patientId: targetPatientId };
+      const records = await MedicalRecord.find(recordQuery)
         .sort({ createdAt: -1 })
         .limit(10);
-      
+
       patientContext = {
-        patient: patient,
+        patient,
         recentRecords: records,
-        recordCount: records.length
+        recordCount: records.length,
       };
     }
 
-    // Generate AI response using OpenAI-style analysis
-    const aiResponse = await generateAIResponse(message, context, patientContext, user);
+    const aiResponse = await generateAIResponse(message.slice(0, 2000), context, patientContext, user);
 
-    // Increment rate limit counter
-    incrementRateLimit(user._id);
-
-    // Log the AI chat interaction
     if (targetPatientId) {
       const accessLog = new AccessLog({
         patientId: targetPatientId,
@@ -91,48 +96,13 @@ export async function POST(request) {
       response: aiResponse,
       timestamp: new Date().toISOString(),
       rateLimitInfo: {
-        remaining: rateLimitCheck.remaining - 1,
-        resetTime: rateLimitCheck.resetTime
-      }
+        remaining: rateLimitCheck.remaining,
+        resetTime: rateLimitCheck.resetAt,
+      },
     });
   } catch (error) {
-    console.error('AI chat error:', error);
-    return Response.json({ error: 'Internal server error' }, { status: 500 });
+    return handleApiError(error, { request, route: 'POST /api/ai/openai-chat' });
   }
-}
-
-function checkRateLimit(userId) {
-  const today = new Date().toDateString();
-  const userKey = `${userId}_${today}`;
-  
-  const userLimit = rateLimitStore.get(userKey) || { count: 0, date: today };
-  
-  // Reset if it's a new day
-  if (userLimit.date !== today) {
-    userLimit.count = 0;
-    userLimit.date = today;
-  }
-  
-  const remaining = DAILY_LIMIT - userLimit.count;
-  const resetTime = new Date();
-  resetTime.setHours(24, 0, 0, 0); // Next midnight
-  
-  return {
-    allowed: userLimit.count < DAILY_LIMIT,
-    remaining: Math.max(0, remaining),
-    resetTime: resetTime.toISOString()
-  };
-}
-
-function incrementRateLimit(userId) {
-  const today = new Date().toDateString();
-  const userKey = `${userId}_${today}`;
-  
-  const userLimit = rateLimitStore.get(userKey) || { count: 0, date: today };
-  userLimit.count += 1;
-  userLimit.date = today;
-  
-  rateLimitStore.set(userKey, userLimit);
 }
 
 async function generateAIResponse(message, context, patientContext, user) {

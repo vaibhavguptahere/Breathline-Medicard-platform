@@ -1,25 +1,35 @@
-import { authenticateToken } from '@/middleware/auth';
+import { requireAuth } from '@/middleware/auth';
 import MedicalRecord from '@/models/MedicalRecord';
-import AccessLog from '@/models/AccessLog';
 import connectDB from '@/lib/mongodb';
+import { isValidObjectId } from '@/lib/validation';
+import {
+  getActiveDoctorPermission,
+  logMedicalRecordAccess,
+} from '@/lib/services/medicalRecordService';
+import { recordAuditEvent } from '@/lib/services/auditService';
+import { handleApiError, AuthorizationError, NotFoundError, ValidationError } from '@/lib/errors';
+import { getRequestId } from '@/lib/logger';
 
 export async function GET(request, { params }) {
+  const requestId = getRequestId(request);
   try {
-    const auth = await authenticateToken(request);
+    const auth = await requireAuth(request, ['doctor']);
     if (auth.error) {
-      return Response.json({ error: auth.error }, { status: auth.status });
+      return Response.json(
+        { error: auth.error, code: auth.code, requestId },
+        { status: auth.status, headers: { 'X-Request-Id': requestId } }
+      );
     }
 
     const { user } = auth;
-    if (user.role !== 'doctor') {
-      return Response.json({ error: 'Access denied' }, { status: 403 });
-    }
-
     const { patientId, recordId } = await params;
+
+    if (!isValidObjectId(patientId) || !isValidObjectId(recordId)) {
+      throw new ValidationError('Invalid patient or record ID');
+    }
 
     await connectDB();
 
-    // Get the specific record and verify access
     const record = await MedicalRecord.findOne({
       _id: recordId,
       patientId,
@@ -28,39 +38,40 @@ export async function GET(request, { params }) {
     }).populate('metadata.doctorId', 'profile.firstName profile.lastName profile.specialization');
 
     if (!record) {
-      return Response.json({ error: 'Record not found or access denied' }, { status: 404 });
+      await recordAuditEvent({
+        action: 'UNAUTHORIZED_ACCESS_ATTEMPT',
+        actorId: user._id,
+        actorRole: 'doctor',
+        targetType: 'medical_record',
+        targetId: recordId,
+        description: 'Doctor attempted to view unauthorized or missing record',
+        severity: 'high',
+        status: 'failure',
+        request,
+      });
+      throw new NotFoundError('Record not found or access denied');
     }
 
-    // Verify access hasn't expired
-    const doctorPermission = record.accessPermissions.find(
-      perm => perm.doctorId.toString() === user._id.toString() && perm.granted
-    );
-
-    if (doctorPermission?.expiresAt && new Date(doctorPermission.expiresAt) < new Date()) {
-      return Response.json({ error: 'Access has expired' }, { status: 403 });
+    const doctorPermission = getActiveDoctorPermission(record, user._id);
+    if (!doctorPermission || doctorPermission.expired) {
+      throw new AuthorizationError('Access has expired');
     }
 
-    // Log the detailed record access
-    const clientIp = request.headers.get('x-forwarded-for') || 
-                    request.headers.get('x-real-ip') || 
-                    'unknown';
-    const userAgent = request.headers.get('user-agent') || 'unknown';
-
-    const accessLog = new AccessLog({
-      patientId,
-      accessorId: user._id,
-      recordId,
+    await logMedicalRecordAccess({
+      user,
+      record,
+      action: 'PATIENT_DATA_ACCESSED',
       accessType: 'view',
-      accessReason: `Doctor viewing record: ${record.title}`,
-      ipAddress: clientIp,
-      userAgent: userAgent,
+      reason: `Doctor viewing record: ${record.title}`,
+      request,
     });
 
-    await accessLog.save();
-
-    return Response.json({ record });
+    return Response.json({ record }, { headers: { 'X-Request-Id': requestId } });
   } catch (error) {
-    console.error('Get record error:', error);
-    return Response.json({ error: 'Internal server error' }, { status: 500 });
+    return handleApiError(error, {
+      request,
+      requestId,
+      route: 'GET /api/auth/doctor/patient-records/[patientId]/[recordId]',
+    });
   }
 }

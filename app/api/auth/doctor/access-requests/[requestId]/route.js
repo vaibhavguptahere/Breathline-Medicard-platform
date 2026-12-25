@@ -14,7 +14,7 @@ export async function PUT(request, { params }) {
       return Response.json({ error: 'Access denied' }, { status: 403 });
     }
 
-    const { requestId } = params;
+    const { requestId } = await params;
     const body = await request.json();
     const { reason, accessLevel, recordCategories, urgency } = body;
 
@@ -66,7 +66,7 @@ export async function DELETE(request, { params }) {
       return Response.json({ error: 'Access denied' }, { status: 403 });
     }
 
-    const { requestId } = params;
+    const { requestId } = await params;
 
     await connectDB();
 

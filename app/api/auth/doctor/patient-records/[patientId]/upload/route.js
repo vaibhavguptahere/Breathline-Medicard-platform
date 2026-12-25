@@ -1,93 +1,76 @@
-import { authenticateToken } from '@/middleware/auth';
+import { requireAuth } from '@/middleware/auth';
 import MedicalRecord from '@/models/MedicalRecord';
-import AccessLog from '@/models/AccessLog';
 import connectDB from '@/lib/mongodb';
-import { uploadFileToCloudinary } from '@/lib/cloudinary';
+import {
+  verifyDoctorCanWritePatient,
+  validateAndUploadFiles,
+  logMedicalRecordAccess,
+} from '@/lib/services/medicalRecordService';
+import { validateRecordPayload } from '@/lib/validation';
+import { handleApiError, ValidationError } from '@/lib/errors';
+import { getRequestId } from '@/lib/logger';
 
 export async function POST(request, context) {
+  const requestId = getRequestId(request);
   try {
-    const auth = await authenticateToken(request);
+    const auth = await requireAuth(request, ['doctor']);
     if (auth.error) {
-      return Response.json({ error: auth.error }, { status: auth.status });
+      return Response.json(
+        { error: auth.error, code: auth.code, requestId },
+        { status: auth.status, headers: { 'X-Request-Id': requestId } }
+      );
     }
 
     const { user } = auth;
-    if (user.role !== 'doctor') {
-      return Response.json({ error: 'Access denied' }, { status: 403 });
-    }
-
     const { patientId } = await context.params;
 
     const formData = await request.formData();
     const files = formData.getAll('files');
     const recordId = formData.get('recordId');
-    const title = formData.get('title');
-    const description = formData.get('description');
-    const category = formData.get('category') || 'general';
-    const recordDate = formData.get('recordDate');
-
-    if (!files || files.length === 0) {
-      return Response.json({ error: 'No files uploaded' }, { status: 400 });
-    }
 
     await connectDB();
 
-    let record;
+    // Enforce doctor write permission for this patient (and record if updating)
+    let record = await verifyDoctorCanWritePatient(user, patientId, recordId || null);
 
-    if (recordId) {
-      record = await MedicalRecord.findById(recordId);
-      if (!record) {
-        return Response.json({ error: 'Record not found' }, { status: 404 });
+    if (!record) {
+      const payloadValidation = validateRecordPayload({
+        title: formData.get('title'),
+        description: formData.get('description') || '',
+        category: formData.get('category') || 'general',
+        recordDate: formData.get('recordDate') || undefined,
+      });
+
+      if (!payloadValidation.valid) {
+        throw new ValidationError(payloadValidation.errors[0], { errors: payloadValidation.errors });
       }
-    } else {
-      if (!title) {
-        return Response.json({ error: 'Title is required for new records' }, { status: 400 });
-      }
+
       record = new MedicalRecord({
         patientId,
-        title,
-        description: description || '',
-        category,
+        title: payloadValidation.data.title,
+        description: payloadValidation.data.description || '',
+        category: payloadValidation.data.category,
         files: [],
         metadata: {
           doctorId: user._id,
-          recordDate: recordDate ? new Date(recordDate) : new Date(),
+          recordDate: payloadValidation.data.recordDate || new Date(),
           isEmergencyVisible: false,
         },
+        accessPermissions: [
+          {
+            doctorId: user._id,
+            granted: true,
+            grantedAt: new Date(),
+            accessLevel: 'write',
+          },
+        ],
       });
     }
 
-    const fileData = [];
-
-    for (const file of files) {
-      const buffer = await file.arrayBuffer();
-      const uint8Array = new Uint8Array(buffer);
-
-      try {
-        const cloudinaryResult = await uploadFileToCloudinary(
-          uint8Array,
-          file.name,
-          `medical-records/${patientId}/doctor-uploads`
-        );
-
-        fileData.push({
-          filename: cloudinaryResult.publicId,
-          originalName: file.name,
-          mimetype: file.type,
-          size: cloudinaryResult.size,
-          cloudinaryUrl: cloudinaryResult.url,
-          cloudinaryPublicId: cloudinaryResult.publicId,
-          encrypted: true,
-          uploadedAt: cloudinaryResult.uploadedAt,
-        });
-      } catch (uploadError) {
-        console.error(`Error uploading ${file.name}:`, uploadError);
-        return Response.json(
-          { error: `Failed to upload ${file.name}: ${uploadError.message}` },
-          { status: 500 }
-        );
-      }
-    }
+    const fileData = await validateAndUploadFiles(
+      files,
+      `medical-records/${patientId}/doctor-uploads`
+    );
 
     record.files.push(...fileData);
 
@@ -95,35 +78,38 @@ export async function POST(request, context) {
       record.metadata.doctorId = user._id;
     }
 
+    const recordDate = formData.get('recordDate');
     if (recordDate) {
-      record.metadata.recordDate = new Date(recordDate);
+      const parsedDate = new Date(recordDate);
+      if (Number.isNaN(parsedDate.getTime())) {
+        throw new ValidationError('Invalid record date');
+      }
+      record.metadata.recordDate = parsedDate;
     }
 
     await record.save();
 
-    const clientIp = request.headers.get('x-forwarded-for') ||
-      request.headers.get('x-real-ip') ||
-      'unknown';
-    const userAgent = request.headers.get('user-agent') || 'unknown';
-
-    const accessLog = new AccessLog({
-      patientId,
-      accessorId: user._id,
-      recordId: record._id,
+    await logMedicalRecordAccess({
+      user,
+      record,
+      action: 'MEDICAL_RECORD_FILE_UPLOADED',
       accessType: 'upload',
-      accessReason: `Doctor uploaded ${fileData.length} file(s) to record: ${record.title}`,
-      ipAddress: clientIp,
-      userAgent: userAgent,
+      reason: `Doctor uploaded ${fileData.length} file(s) to record`,
+      request,
     });
 
-    await accessLog.save();
-
-    return Response.json({
-      message: 'Files uploaded successfully',
-      record,
-    }, { status: 201 });
+    return Response.json(
+      {
+        message: 'Files uploaded successfully',
+        record,
+      },
+      { status: 201, headers: { 'X-Request-Id': requestId } }
+    );
   } catch (error) {
-    console.error('Doctor upload error:', error);
-    return Response.json({ error: 'Internal server error' }, { status: 500 });
+    return handleApiError(error, {
+      request,
+      requestId,
+      route: 'POST /api/auth/doctor/patient-records/[patientId]/upload',
+    });
   }
 }

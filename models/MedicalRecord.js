@@ -5,12 +5,18 @@ const medicalRecordSchema = new mongoose.Schema({
     type: mongoose.Schema.Types.ObjectId,
     ref: 'User',
     required: true,
+    index: true,
   },
   title: {
     type: String,
     required: true,
+    trim: true,
+    maxlength: 200,
   },
-  description: String,
+  description: {
+    type: String,
+    maxlength: 4000,
+  },
   category: {
     type: String,
     enum: ['general', 'lab-results', 'prescription', 'imaging', 'emergency', 'consultation'],
@@ -24,6 +30,12 @@ const medicalRecordSchema = new mongoose.Schema({
     path: String,
     cloudinaryUrl: String,
     cloudinaryPublicId: String,
+    format: String,
+    storageAccessType: {
+      type: String,
+      enum: ['upload', 'authenticated', 'private'],
+      default: 'upload',
+    },
     encrypted: Boolean,
     uploadedAt: Date,
   }],
@@ -44,11 +56,19 @@ const medicalRecordSchema = new mongoose.Schema({
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
     },
-    granted: Date,
-    expiresAt: Date,
     granted: {
       type: Boolean,
       default: false,
+    },
+    grantedAt: {
+      type: Date,
+      default: Date.now,
+    },
+    expiresAt: Date,
+    accessLevel: {
+      type: String,
+      enum: ['read', 'write', 'full'],
+      default: 'read',
     },
   }],
   createdAt: {
@@ -59,6 +79,11 @@ const medicalRecordSchema = new mongoose.Schema({
     type: Date,
     default: Date.now,
   },
+});
+
+medicalRecordSchema.pre('save', function updateTimestamp(next) {
+  this.updatedAt = new Date();
+  next();
 });
 
 export default mongoose.models.MedicalRecord || mongoose.model('MedicalRecord', medicalRecordSchema);

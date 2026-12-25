@@ -1,90 +1,62 @@
 import connectDB from '@/lib/mongodb';
-import User from '@/models/User';
-import MedicalRecord from '@/models/MedicalRecord';
-import AccessLog from '@/models/AccessLog';
-import { verifyToken } from '@/lib/auth';
 import { authenticateToken } from '@/middleware/auth';
+import { accessEmergencyPatientData } from '@/lib/services/emergencyAccessService';
+import { emergencyAccessLimiter, enforceRateLimit } from '@/lib/rateLimit';
+import { handleApiError, ValidationError } from '@/lib/errors';
+import { getRequestId } from '@/lib/logger';
 
 export async function POST(request) {
+  const requestId = getRequestId(request);
+  const rateLimitResponse = enforceRateLimit(
+    request,
+    emergencyAccessLimiter,
+    'emergency-access'
+  );
+  if (rateLimitResponse) return rateLimitResponse;
+
   try {
     await connectDB();
-    
+
     const body = await request.json();
-    const { qrToken } = body;
+    const qrToken = body?.qrToken;
 
-    if (!qrToken) {
-      return Response.json({ error: 'QR token is required' }, { status: 400 });
+    if (!qrToken || typeof qrToken !== 'string') {
+      throw new ValidationError('QR token is required');
     }
 
-    // Try to authenticate the emergency responder first
-    const auth = await authenticateToken(request);
-    let emergencyUserId = null;
-    
-    if (!auth.error && auth.user && auth.user.role === 'emergency') {
-      emergencyUserId = auth.user._id;
+    // Optionally attribute access if an authenticated emergency responder calls this endpoint
+    let emergencyUser = null;
+    if (request.headers.get('authorization')) {
+      const auth = await authenticateToken(request);
+      if (!auth.error && auth.user && auth.user.role === 'emergency') {
+        emergencyUser = auth.user;
+      }
     }
 
-    // Verify the QR token
-    const decoded = verifyToken(qrToken);
-    if (!decoded || decoded.type !== 'emergency') {
-      return Response.json({ error: 'Invalid or expired emergency token' }, { status: 401 });
-    }
-
-    // Find the patient
-    const patient = await User.findById(decoded.userId);
-    if (!patient || patient.role !== 'patient') {
-      return Response.json({ error: 'Patient not found' }, { status: 404 });
-    }
-
-    // Get emergency-visible medical records
-    const emergencyRecords = await MedicalRecord.find({
-      patientId: patient._id,
-      'metadata.isEmergencyVisible': true
-    }).select('title description category metadata.recordDate');
-
-    // Log the emergency access
-    const clientIp = request.headers.get('x-forwarded-for') || 
-                    request.headers.get('x-real-ip') || 
-                    'unknown';
-    const userAgent = request.headers.get('user-agent') || 'unknown';
-
-    const accessLog = new AccessLog({
-      patientId: patient._id,
-      accessorId: emergencyUserId, // Will be null for anonymous access
-      accessType: emergencyUserId ? 'emergency-access' : 'qr-access',
-      accessReason: 'Emergency QR code access',
-      ipAddress: clientIp,
-      userAgent: userAgent,
-      emergencyToken: qrToken,
+    const result = await accessEmergencyPatientData({
+      rawToken: qrToken,
+      emergencyUser,
+      request,
     });
 
-    await accessLog.save();
-
-    // Return patient data (limited for emergency use)
-    const patientData = {
-      profile: {
-        firstName: patient.profile.firstName,
-        lastName: patient.profile.lastName,
-        dateOfBirth: patient.profile.dateOfBirth,
-        phone: patient.profile.phone,
-        address: patient.profile.address,
-        emergencyContact: patient.profile.emergencyContact,
+    return Response.json(
+      {
+        message: 'Emergency access granted',
+        patient: result.patient,
+        accessId: result.accessId,
       },
-      emergencyRecords: emergencyRecords.map(record => ({
-        title: record.title,
-        description: record.description,
-        category: record.category,
-        recordDate: record.metadata.recordDate,
-      })),
-    };
-
-    return Response.json({
-      message: 'Emergency access granted',
-      patient: patientData,
-      accessId: accessLog._id,
-    });
+      {
+        headers: {
+          'Cache-Control': 'no-store',
+          'X-Request-Id': requestId,
+        },
+      }
+    );
   } catch (error) {
-    console.error('Emergency access error:', error);
-    return Response.json({ error: 'Internal server error' }, { status: 500 });
+    return handleApiError(error, {
+      request,
+      requestId,
+      route: 'POST /api/auth/emergency/access',
+    });
   }
 }

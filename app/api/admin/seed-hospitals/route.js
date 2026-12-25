@@ -1,5 +1,9 @@
 import connectDB from '@/lib/mongodb';
 import Hospital from '@/models/Hospital';
+import { requireAuth } from '@/middleware/auth';
+import { recordAuditEvent } from '@/lib/services/auditService';
+import { handleApiError } from '@/lib/errors';
+import { getRequestId } from '@/lib/logger';
 
 const SAMPLE_HOSPITALS = [
   {
@@ -77,32 +81,53 @@ const SAMPLE_HOSPITALS = [
 ];
 
 export async function POST(request) {
+  const requestId = getRequestId(request);
   try {
-    const auth = request.headers.get('authorization');
-    if (!auth || !auth.startsWith('Bearer ')) {
-      return Response.json({ error: 'Unauthorized' }, { status: 401 });
+    const auth = await requireAuth(request, ['admin']);
+    if (auth.error) {
+      return Response.json(
+        { error: auth.error, code: auth.code, requestId },
+        { status: auth.status, headers: { 'X-Request-Id': requestId } }
+      );
     }
 
     await connectDB();
 
     const existingHospitals = await Hospital.countDocuments();
     if (existingHospitals > 0) {
-      return Response.json({
-        message: 'Hospitals already exist',
-        count: existingHospitals,
-      });
+      return Response.json(
+        {
+          message: 'Hospitals already exist',
+          count: existingHospitals,
+        },
+        { headers: { 'X-Request-Id': requestId } }
+      );
     }
 
     const insertedHospitals = await Hospital.insertMany(SAMPLE_HOSPITALS);
 
-    return Response.json({
-      message: 'Hospitals seeded successfully',
-      count: insertedHospitals.length,
-      hospitals: insertedHospitals,
+    await recordAuditEvent({
+      action: 'ADMIN_ACTION',
+      actorId: auth.user._id,
+      actorRole: 'admin',
+      targetType: 'hospital',
+      description: `Admin seeded ${insertedHospitals.length} hospitals`,
+      details: { count: insertedHospitals.length },
+      severity: 'medium',
+      status: 'success',
+      request,
     });
+
+    return Response.json(
+      {
+        message: 'Hospitals seeded successfully',
+        count: insertedHospitals.length,
+        hospitals: insertedHospitals,
+      },
+      { headers: { 'X-Request-Id': requestId } }
+    );
   } catch (error) {
-    console.error('Seed hospitals error:', error);
-    return Response.json({ error: 'Internal server error' }, { status: 500 });
+    return handleApiError(error, { request, requestId, route: 'POST /api/admin/seed-hospitals' });
   }
 }
 

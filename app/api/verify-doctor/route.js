@@ -1,17 +1,23 @@
 import DoctorVerificationCache from '@/models/DoctorVerificationCache';
 import connectDB from '@/lib/mongodb';
+import { withRetry } from '@/lib/retry';
+import { verificationLimiter, enforceRateLimit } from '@/lib/rateLimit';
 
 const NMC_API_URL = 'https://www.nmc.org.in/MCIRest/open/getList';
 
 async function verifyWithNmcApi(licenseNumber) {
   try {
-    const response = await fetch(`${NMC_API_URL}?regnNo=${encodeURIComponent(licenseNumber)}`, {
-      method: 'GET',
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-      },
-      timeout: 10000,
-    });
+    const response = await withRetry(
+      () =>
+        fetch(`${NMC_API_URL}?regnNo=${encodeURIComponent(licenseNumber)}`, {
+          method: 'GET',
+          headers: {
+            'User-Agent': 'Breathline-Verification/1.0',
+          },
+          signal: AbortSignal.timeout(10000),
+        }),
+      { retries: 1, baseDelayMs: 300 }
+    );
 
     if (!response.ok) {
       throw new Error(`NMC API returned ${response.status}`);
@@ -90,6 +96,9 @@ async function saveVerificationToCache(licenseNumber, verificationData, source) 
 }
 
 export async function POST(request) {
+  const rateLimitResponse = enforceRateLimit(request, verificationLimiter, 'verify-doctor');
+  if (rateLimitResponse) return rateLimitResponse;
+
   try {
     const { licenseNumber } = await request.json();
 

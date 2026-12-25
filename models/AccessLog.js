@@ -9,7 +9,8 @@ const accessLogSchema = new mongoose.Schema({
   accessorId: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'User',
-    required: true,
+    required: false,
+    default: null,
   },
   recordId: {
     type: mongoose.Schema.Types.ObjectId,
@@ -17,7 +18,7 @@ const accessLogSchema = new mongoose.Schema({
   },
   accessType: {
     type: String,
-    enum: ['view', 'download', 'emergency-access', 'qr-access'],
+    enum: ['view', 'download', 'upload', 'emergency-access', 'qr-access'],
     required: true,
   },
   accessReason: String,
@@ -27,7 +28,11 @@ const accessLogSchema = new mongoose.Schema({
     type: Date,
     default: Date.now,
   },
-  emergencyToken: String,
+  // Store non-reversible identifier/hash prefix only — never raw JWT tokens
+  emergencyTokenId: String,
 });
+
+accessLogSchema.index({ patientId: 1, timestamp: -1 });
+accessLogSchema.index({ accessorId: 1, timestamp: -1 });
 
 export default mongoose.models.AccessLog || mongoose.model('AccessLog', accessLogSchema);

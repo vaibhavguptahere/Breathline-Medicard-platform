@@ -1,0 +1,533 @@
+openapi: 3.1.0
+info:
+  title: Breathline Healthcare Management API
+  version: 0.1.0
+  description: |
+    REST API specification for the Breathline Next.js healthcare management platform.
+    Covers authentication, patient medical records, doctor access workflows,
+    emergency QR token lifecycle, secure file access, verification endpoints,
+    AI assistant endpoints (rule-based/template-based), administration, and health checks.
+    All examples use synthetic placeholder data.
+servers:
+  - url: http://localhost:3000
+    description: Local development server
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: HS256 JWT issued by /api/auth/login or /api/auth/register (type=auth). Emergency QR tokens are rejected on account endpoints.
+  schemas:
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+        code:
+          type: string
+        requestId:
+          type: string
+    Pagination:
+      type: object
+      properties:
+        total: { type: integer }
+        page: { type: integer }
+        limit: { type: integer }
+        pages: { type: integer }
+    UserSummary:
+      type: object
+      properties:
+        id: { type: string, example: "507f1f77bcf86cd799439011" }
+        email: { type: string, example: "patient@example.com" }
+        role: { type: string, enum: [patient, doctor, emergency, admin] }
+        profile: { type: object }
+        isActive: { type: boolean }
+    MedicalRecord:
+      type: object
+      properties:
+        _id: { type: string }
+        patientId: { type: string }
+        title: { type: string, example: "Penicillin Allergy Card" }
+        description: { type: string, example: "Severe allergic reaction to penicillin." }
+        category:
+          type: string
+          enum: [general, lab-results, prescription, imaging, emergency, consultation]
+        files:
+          type: array
+          items:
+            type: object
+            properties:
+              filename: { type: string }
+              originalName: { type: string }
+              mimetype: { type: string }
+              size: { type: integer }
+              uploadedAt: { type: string, format: date-time }
+        metadata:
+          type: object
+          properties:
+            recordDate: { type: string, format: date-time }
+            isEmergencyVisible: { type: boolean }
+
+paths:
+  /api/health:
+    get:
+      summary: Service and database health check
+      tags: [Observability]
+      responses:
+        '200':
+          description: Service healthy
+        '503':
+          description: Database unreachable or degraded
+
+  /api/auth/register:
+    post:
+      summary: Register a patient, doctor, or emergency responder account
+      tags: [Authentication]
+      description: Self-registration for privileged roles (e.g., admin) is blocked. Password must be 8-128 characters with at least one letter and one number. Rate limited.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              email: "alice@example.com"
+              password: "Password123"
+              role: "patient"
+              firstName: "Alice"
+              lastName: "Example"
+              phone: "+1-555-0100"
+      responses:
+        '201': { description: Account created and JWT issued }
+        '400': { description: Validation error }
+        '403': { description: Disallowed role requested }
+        '409': { description: Email already exists }
+        '429': { description: Rate limit exceeded }
+
+  /api/auth/login:
+    post:
+      summary: Authenticate user and issue JWT
+      tags: [Authentication]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              email: "alice@example.com"
+              password: "Password123"
+      responses:
+        '200': { description: Login successful }
+        '400': { description: Invalid input format }
+        '401': { description: Invalid credentials or deactivated account }
+        '429': { description: Rate limit exceeded }
+
+  /api/auth/notifications:
+    get:
+      summary: List role-scoped notifications
+      tags: [Notifications]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Notifications returned }
+        '401': { description: Unauthorized }
+    patch:
+      summary: Acknowledge notification update (stub)
+      tags: [Notifications]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Notification acknowledged }
+
+  /api/auth/patient/profile:
+    get:
+      summary: Get authenticated user profile
+      tags: [Patient]
+      security: [{ bearerAuth: [] }]
+      responses: { '200': { description: Profile returned } }
+    put:
+      summary: Update patient profile
+      tags: [Patient]
+      security: [{ bearerAuth: [] }]
+      responses: { '200': { description: Profile updated } }
+
+  /api/auth/patient/settings:
+    get:
+      summary: Get patient notification settings
+      tags: [Patient]
+      security: [{ bearerAuth: [] }]
+      responses: { '200': { description: Settings returned } }
+    put:
+      summary: Update patient notification settings
+      tags: [Patient]
+      security: [{ bearerAuth: [] }]
+      responses: { '200': { description: Settings updated } }
+
+  /api/auth/patient/dashboard-stats:
+    get:
+      summary: Get patient dashboard statistics
+      tags: [Patient]
+      security: [{ bearerAuth: [] }]
+      responses: { '200': { description: Stats returned } }
+
+  /api/auth/patient/records:
+    get:
+      summary: List authenticated patient's medical records
+      tags: [Medical Records]
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: page, in: query, schema: { type: integer, default: 1 } }
+        - { name: limit, in: query, schema: { type: integer, default: 10, maximum: 100 } }
+        - { name: category, in: query, schema: { type: string } }
+      responses:
+        '200': { description: Paginated list of patient records }
+        '400': { description: Invalid category }
+        '403': { description: Patient role required }
+    post:
+      summary: Create a medical record
+      tags: [Medical Records]
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              title: "Allergy Summary"
+              description: "Penicillin allergy - severe"
+              category: "emergency"
+              isEmergencyVisible: true
+      responses:
+        '201': { description: Record created }
+        '400': { description: Validation error }
+
+  /api/auth/patient/records/{recordId}:
+    get:
+      summary: Get a single patient-owned medical record
+      tags: [Medical Records]
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: recordId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Record returned }
+        '400': { description: Invalid record ID }
+        '404': { description: Record not found }
+    put:
+      summary: Partially update a patient-owned medical record
+      tags: [Medical Records]
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: recordId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Record updated }
+        '404': { description: Record not found }
+    delete:
+      summary: Delete a patient-owned medical record
+      tags: [Medical Records]
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: recordId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Record deleted }
+        '404': { description: Record not found }
+
+  /api/auth/patient/records/{recordId}/download:
+    get:
+      summary: Get a time-limited signed download URL for a patient-owned record file
+      tags: [Files]
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: recordId, in: path, required: true, schema: { type: string } }
+        - { name: fileIndex, in: query, schema: { type: integer, default: 0 } }
+      responses:
+        '200': { description: Signed download URL returned and access logged }
+        '404': { description: Record or file not found }
+
+  /api/auth/patient/upload:
+    post:
+      summary: Upload up to 5 validated medical files to Cloudinary (authenticated delivery)
+      tags: [Files]
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                files: { type: array, items: { type: string, format: binary } }
+                title: { type: string }
+                description: { type: string }
+                category: { type: string }
+                isEmergencyVisible: { type: boolean }
+      responses:
+        '201': { description: Files uploaded and record created }
+        '400': { description: Invalid file type, extension, magic bytes, or size (>10MB) }
+        '502': { description: Cloudinary upload error }
+
+  /api/auth/patient/emergency-qr:
+    post:
+      summary: Issue a revocable, time-limited emergency QR token
+      tags: [Emergency QR]
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        content:
+          application/json:
+            example:
+              expiresIn: "24h"
+      responses:
+        '200': { description: QR token issued (allowed expiries: 1h, 6h, 12h, 24h, 48h, 7d) }
+        '400': { description: Invalid expiry duration }
+        '429': { description: Rate limit exceeded }
+    delete:
+      summary: Revoke one (by tokenId) or all active emergency QR tokens for the patient
+      tags: [Emergency QR]
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: tokenId, in: query, required: false, schema: { type: string } }
+      responses:
+        '200': { description: Token(s) revoked }
+
+  /api/auth/patient/shared-access:
+    get:
+      summary: List doctors granted access to patient records
+      tags: [Access Control]
+      security: [{ bearerAuth: [] }]
+      responses: { '200': { description: Shared access list } }
+    post:
+      summary: Grant a doctor time-limited access to selected record categories
+      tags: [Access Control]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '201': { description: Access granted and audited }
+        '400': { description: Validation error }
+        '404': { description: Doctor not found }
+
+  /api/auth/patient/shared-access/{accessId}:
+    delete:
+      summary: Revoke a doctor's access across all patient records
+      tags: [Access Control]
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: accessId, in: path, required: true, schema: { type: string }, description: Doctor ObjectId }
+      responses:
+        '200': { description: Access revoked and audited }
+        '404': { description: Permission not found }
+
+  /api/auth/patient/access-requests:
+    get:
+      summary: List incoming doctor access requests for the patient
+      tags: [Access Control]
+      security: [{ bearerAuth: [] }]
+      responses: { '200': { description: Requests returned } }
+
+  /api/auth/patient/access-requests/{requestId}:
+    patch:
+      summary: Approve or deny a doctor access request
+      tags: [Access Control]
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: requestId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Request updated and audited }
+        '403': { description: Not request owner }
+        '404': { description: Request not found }
+
+  /api/auth/emergency/access:
+    post:
+      summary: Access strictly emergency-visible patient info using a valid QR token
+      tags: [Emergency QR]
+      description: Public or emergency-responder-authenticated endpoint. Rate limited. Returns only emergency-visible records and core contact info (excludes email, password, address). Never logs raw QR tokens.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              qrToken: "<signed-emergency-qr-jwt>"
+      responses:
+        '200': { description: Restricted emergency data returned and logged }
+        '400': { description: Missing or malformed QR token }
+        '401': { description: Invalid, expired, or revoked QR token }
+        '404': { description: Patient not found }
+        '429': { description: Rate limit exceeded }
+
+  /api/auth/emergency/dashboard-stats:
+    get:
+      summary: Get emergency responder access metrics and recent scans
+      tags: [Emergency]
+      security: [{ bearerAuth: [] }]
+      responses: { '200': { description: Stats returned } }
+
+  /api/auth/emergency/profile:
+    get: { summary: Get emergency responder profile, tags: [Emergency], security: [{ bearerAuth: [] }], responses: { '200': { description: OK } } }
+    put: { summary: Update emergency responder profile, tags: [Emergency], security: [{ bearerAuth: [] }], responses: { '200': { description: OK } } }
+
+  /api/auth/emergency/settings:
+    put: { summary: Update emergency responder settings, tags: [Emergency], security: [{ bearerAuth: [] }], responses: { '200': { description: OK } } }
+
+  /api/auth/emergency/change-password:
+    post: { summary: Change emergency responder password, tags: [Emergency], security: [{ bearerAuth: [] }], responses: { '200': { description: OK }, '400': { description: Weak or incorrect password } } }
+
+  /api/auth/doctor/profile:
+    get: { summary: Get doctor profile, tags: [Doctor], security: [{ bearerAuth: [] }], responses: { '200': { description: OK } } }
+    put: { summary: Update doctor profile, tags: [Doctor], security: [{ bearerAuth: [] }], responses: { '200': { description: OK } } }
+
+  /api/auth/doctor/settings:
+    put: { summary: Update doctor settings, tags: [Doctor], security: [{ bearerAuth: [] }], responses: { '200': { description: OK } } }
+
+  /api/auth/doctor/change-password:
+    post: { summary: Change doctor password, tags: [Doctor], security: [{ bearerAuth: [] }], responses: { '200': { description: OK }, '400': { description: Weak or incorrect password } } }
+
+  /api/auth/doctor/dashboard-stats:
+    get: { summary: Get doctor dashboard statistics, tags: [Doctor], security: [{ bearerAuth: [] }], responses: { '200': { description: OK } } }
+
+  /api/auth/doctor/patients:
+    get: { summary: List patients who granted active access to the doctor, tags: [Doctor], security: [{ bearerAuth: [] }], responses: { '200': { description: OK } } }
+
+  /api/auth/doctor/request-access:
+    post: { summary: Submit a new patient record access request, tags: [Doctor], security: [{ bearerAuth: [] }], responses: { '201': { description: Request created } } }
+
+  /api/auth/doctor/access-requests:
+    get: { summary: List doctor's sent access requests, tags: [Doctor], security: [{ bearerAuth: [] }], responses: { '200': { description: OK } } }
+
+  /api/auth/doctor/access-requests/{requestId}:
+    put: { summary: Update a pending access request, tags: [Doctor], security: [{ bearerAuth: [] }], responses: { '200': { description: OK } } }
+    delete: { summary: Delete a pending access request, tags: [Doctor], security: [{ bearerAuth: [] }], responses: { '200': { description: OK } } }
+
+  /api/auth/doctor/patient-records/{patientId}:
+    get:
+      summary: List authorized patient records for a doctor
+      tags: [Doctor]
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: patientId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Authorized records returned and logged }
+        '403': { description: No access or expired permission }
+
+  /api/auth/doctor/patient-records/{patientId}/{recordId}:
+    get:
+      summary: View a specific authorized patient record
+      tags: [Doctor]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Record returned }
+        '403': { description: Permission expired }
+        '404': { description: Record not found or access denied }
+
+  /api/auth/doctor/patient-records/{patientId}/{recordId}/download:
+    get:
+      summary: Download file from authorized record (requires write or full access level)
+      tags: [Doctor]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Signed download URL returned }
+        '403': { description: Read-only or expired permission }
+
+  /api/auth/doctor/patient-records/{patientId}/upload:
+    post:
+      summary: Upload validated medical files to a patient record (requires active write/full access)
+      tags: [Doctor]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '201': { description: Files uploaded }
+        '400': { description: Invalid file or payload }
+        '403': { description: Doctor lacks write permission }
+
+  /api/auth/doctor/verification/upload:
+    get: { summary: Get doctor verification document status, tags: [Verification], security: [{ bearerAuth: [] }], responses: { '200': { description: OK } } }
+    post: { summary: Submit doctor verification document metadata, tags: [Verification], security: [{ bearerAuth: [] }], responses: { '200': { description: Submitted } } }
+
+  /api/files/download/{fileId}:
+    get:
+      summary: Get signed download URL for a file (strictly scoped to owner, granted doctor, or matching emergency-visible QR token)
+      tags: [Files]
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: fileId, in: path, required: true, schema: { type: string } }
+        - { name: recordId, in: query, schema: { type: string } }
+        - { name: emergency, in: query, schema: { type: string } }
+      responses:
+        '200': { description: Signed download URL returned }
+        '401': { description: Unauthorized or invalid QR token }
+        '403': { description: Access denied (including cross-patient QR mismatch) }
+        '404': { description: Record or file not found }
+
+  /api/files/stream/{fileId}:
+    get:
+      summary: Redirect to signed Cloudinary URL for authorized file streaming
+      tags: [Files]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '307': { description: Redirect to signed file URL }
+        '403': { description: Access denied }
+
+  /api/files/view/{fileId}:
+    get:
+      summary: Retrieve authorized file preview metadata and signed URL
+      tags: [Files]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Preview metadata returned }
+        '403': { description: Access denied }
+
+  /api/hospitals:
+    get: { summary: List active hospitals, tags: [Hospitals], responses: { '200': { description: Hospital list } } }
+    post: { summary: Create a hospital (admin only), tags: [Hospitals], security: [{ bearerAuth: [] }], responses: { '201': { description: Created }, '403': { description: Admin required } } }
+
+  /api/hospitals/{hospitalId}/doctors:
+    get: { summary: List active doctors affiliated with a hospital, tags: [Hospitals], responses: { '200': { description: Doctor list }, '404': { description: Hospital not found } } }
+
+  /api/verify-doctor:
+    get: { summary: Check cached NMC doctor verification status, tags: [Verification], responses: { '200': { description: Cached status }, '404': { description: Not found } } }
+    post: { summary: Verify doctor license number against NMC API with cache and retry, tags: [Verification], responses: { '200': { description: Verification result }, '429': { description: Rate limited } } }
+
+  /api/verify-hospital:
+    get: { summary: Check cached ABDM hospital verification status, tags: [Verification], responses: { '200': { description: Cached status }, '404': { description: Not found } } }
+    post: { summary: Verify hospital ID against ABDM API with cache and retry, tags: [Verification], responses: { '200': { description: Verification result }, '429': { description: Rate limited } } }
+
+  /api/ai/openai-chat:
+    post: { summary: Rule-based medical chat assistant (rate-limited; no external LLM call), tags: [AI (Rule-Based/Simulated)], security: [{ bearerAuth: [] }], responses: { '200': { description: Response returned }, '403': { description: Unauthorized patient access }, '429': { description: Daily limit reached } } }
+
+  /api/ai/rate-limit:
+    get: { summary: Check remaining daily AI assistant quota, tags: [AI (Rule-Based/Simulated)], security: [{ bearerAuth: [] }], responses: { '200': { description: Quota returned } } }
+
+  /api/ai/smart-diagnosis:
+    post: { summary: Keyword-based clinical support analysis (patient or authorized doctor only), tags: [AI (Rule-Based/Simulated)], security: [{ bearerAuth: [] }], responses: { '200': { description: Analysis returned }, '403': { description: Unauthorized } } }
+
+  /api/ai/analyze-document:
+    post: { summary: Simulated document analysis template endpoint, tags: [AI (Rule-Based/Simulated)], security: [{ bearerAuth: [] }], responses: { '200': { description: Simulated analysis returned } } }
+
+  /api/ai/patient-summary:
+    post: { summary: Simulated patient summary template endpoint, tags: [AI (Rule-Based/Simulated)], security: [{ bearerAuth: [] }], responses: { '200': { description: Simulated summary returned } } }
+
+  /api/admin/audit-logs:
+    get: { summary: Query security audit logs (admin only), tags: [Admin], security: [{ bearerAuth: [] }], responses: { '200': { description: Audit logs returned }, '403': { description: Admin required } } }
+    post: { summary: Create a manual audit log entry (admin only), tags: [Admin], security: [{ bearerAuth: [] }], responses: { '201': { description: Created } } }
+
+  /api/admin/dashboard-stats:
+    get: { summary: Admin dashboard metrics, tags: [Admin], security: [{ bearerAuth: [] }], responses: { '200': { description: Stats returned } } }
+
+  /api/admin/doctor-verification:
+    get: { summary: List doctor verification submissions (admin only), tags: [Admin], security: [{ bearerAuth: [] }], responses: { '200': { description: List returned } } }
+    patch: { summary: Approve, reject, suspend, or request resubmission (admin only), tags: [Admin], security: [{ bearerAuth: [] }], responses: { '200': { description: Updated } } }
+
+  /api/admin/patient-access-requests:
+    get: { summary: List patient access requests (admin only), tags: [Admin], security: [{ bearerAuth: [] }], responses: { '200': { description: List returned } } }
+
+  /api/admin/verification-cache:
+    get: { summary: List cached doctor/hospital verification entries (admin only), tags: [Admin], security: [{ bearerAuth: [] }], responses: { '200': { description: List returned } } }
+
+  /api/admin/verify-doctor-cache:
+    patch: { summary: Approve or reject cached doctor license entry (admin only), tags: [Admin], security: [{ bearerAuth: [] }], responses: { '200': { description: Updated } } }
+
+  /api/admin/seed-hospitals:
+    get: { summary: Get hospital seed count, tags: [Admin], responses: { '200': { description: Count returned } } }
+    post: { summary: Seed sample hospitals (admin only), tags: [Admin], security: [{ bearerAuth: [] }], responses: { '200': { description: Seeded }, '403': { description: Admin required } } }
+
+  /api/admin/setup-admin:
+    get: { summary: Check whether an admin account exists, tags: [Admin], responses: { '200': { description: Status returned } } }
+    post:
+      summary: Bootstrap initial admin account (disabled unless ADMIN_SETUP_TOKEN, ADMIN_EMAIL, ADMIN_PASSWORD are set)
+      tags: [Admin]
+      parameters:
+        - { name: x-setup-token, in: header, required: true, schema: { type: string } }
+      responses:
+        '201': { description: Admin created }
+        '403': { description: Disabled or invalid setup token }

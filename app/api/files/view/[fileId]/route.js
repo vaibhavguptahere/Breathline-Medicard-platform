@@ -1,146 +1,149 @@
 import { authenticateToken } from '@/middleware/auth';
 import MedicalRecord from '@/models/MedicalRecord';
-import AccessLog from '@/models/AccessLog';
 import connectDB from '@/lib/mongodb';
+import { isValidObjectId } from '@/lib/validation';
+import {
+  canUserAccessRecord,
+  authorizeEmergencyFileAccess,
+  resolveSecureDownloadUrl,
+  logMedicalRecordAccess,
+} from '@/lib/services/medicalRecordService';
+import { validateEmergencyQRToken } from '@/lib/services/emergencyAccessService';
+import { recordAuditEvent } from '@/lib/services/auditService';
+import { handleApiError, AuthorizationError, NotFoundError, ValidationError } from '@/lib/errors';
+import { getRequestId } from '@/lib/logger';
 
 export async function GET(request, { params }) {
+  const requestId = getRequestId(request);
   try {
-    const { fileId } = params;
+    const { fileId } = await params;
     const { searchParams } = new URL(request.url);
     const recordId = searchParams.get('recordId');
-    const fileIndex = parseInt(searchParams.get('fileIndex')) || 0;
-
-    // Check if it's an emergency access
+    const fileIndex = Number.parseInt(searchParams.get('fileIndex'), 10) || 0;
     const emergencyToken = searchParams.get('emergency');
+
+    await connectDB();
+
     let user = null;
-    let isEmergencyAccess = false;
+    let decodedQr = null;
+    let emergencyTokenId = undefined;
 
     if (emergencyToken) {
-      const { verifyToken } = await import('@/lib/auth');
-      const decoded = verifyToken(emergencyToken);
-      if (decoded && decoded.type === 'emergency') {
-        isEmergencyAccess = true;
-      } else {
-        return Response.json({ error: 'Invalid emergency token' }, { status: 401 });
-      }
+      const qrResult = await validateEmergencyQRToken(emergencyToken, request);
+      decodedQr = qrResult.decoded;
+      emergencyTokenId = qrResult.emergencyTokenId;
     } else {
       const auth = await authenticateToken(request);
       if (auth.error) {
-        return Response.json({ error: auth.error }, { status: auth.status });
+        return Response.json(
+          { error: auth.error, code: auth.code, requestId },
+          { status: auth.status, headers: { 'X-Request-Id': requestId } }
+        );
       }
       user = auth.user;
     }
 
-    await connectDB();
-
-    // Find the medical record
     let record;
     if (recordId) {
+      if (!isValidObjectId(recordId)) {
+        throw new ValidationError('Invalid record ID');
+      }
       record = await MedicalRecord.findById(recordId);
     } else {
-      record = await MedicalRecord.findOne({
-        'files.filename': fileId
-      });
+      record = await MedicalRecord.findOne({ 'files.filename': fileId });
     }
 
     if (!record) {
-      return Response.json({ error: 'Record not found' }, { status: 404 });
+      throw new NotFoundError('Record not found');
     }
 
-    // Find the specific file
-    const file = record.files.find(f => f.filename === fileId) || record.files[fileIndex];
+    const file = record.files.find((f) => f.filename === fileId) || record.files[fileIndex];
     if (!file) {
-      return Response.json({ error: 'File not found' }, { status: 404 });
+      throw new NotFoundError('File not found');
     }
 
-    // Check access permissions
-    if (!isEmergencyAccess) {
-      let hasAccess = false;
+    const access = decodedQr
+      ? await authorizeEmergencyFileAccess(decodedQr, record)
+      : canUserAccessRecord(user, record);
 
-      if (user.role === 'patient') {
-        hasAccess = record.patientId.toString() === user._id.toString();
-      } else if (user.role === 'doctor') {
-        const permission = record.accessPermissions.find(
-          perm => perm.doctorId.toString() === user._id.toString() && perm.granted
-        );
-        hasAccess = permission && (!permission.expiresAt || new Date(permission.expiresAt) > new Date());
-      } else if (user.role === 'emergency') {
-        hasAccess = record.metadata.isEmergencyVisible;
-      }
-
-      if (!hasAccess) {
-        return Response.json({ error: 'Access denied' }, { status: 403 });
-      }
+    if (!access.allowed) {
+      await recordAuditEvent({
+        action: 'UNAUTHORIZED_ACCESS_ATTEMPT',
+        actorId: user?._id || null,
+        actorRole: user?.role || 'anonymous',
+        targetType: 'file',
+        targetId: record._id,
+        description: `Denied file view attempt (${access.reason})`,
+        details: { reason: access.reason },
+        severity: 'high',
+        status: 'failure',
+        request,
+      });
+      throw new AuthorizationError('Access denied');
     }
 
-    // Log the view access
-    const clientIp = request.headers.get('x-forwarded-for') || 
-                    request.headers.get('x-real-ip') || 
-                    'unknown';
-    const userAgent = request.headers.get('user-agent') || 'unknown';
-
-    const accessLog = new AccessLog({
-      patientId: record.patientId,
-      accessorId: user?._id || null,
-      recordId: record._id,
+    await logMedicalRecordAccess({
+      user,
+      record,
+      action: 'PATIENT_DATA_ACCESSED',
       accessType: 'view',
-      accessReason: isEmergencyAccess ? 'Emergency QR access view' : `${user?.role} viewing file: ${file.originalName}`,
-      ipAddress: clientIp,
-      userAgent: userAgent,
-      emergencyToken: isEmergencyAccess ? emergencyToken : undefined,
+      reason: decodedQr
+        ? 'Emergency QR access view'
+        : `${user.role} viewing file: ${file.originalName}`,
+      request,
+      emergencyTokenId,
     });
 
-    await accessLog.save();
-
-    // Generate file preview content based on file type
-    let previewContent = null;
-    const fileStreamUrl = file.cloudinaryUrl ? file.cloudinaryUrl : `/api/files/stream/${file.filename}?recordId=${record._id}`;
+    const fileStreamUrl = resolveSecureDownloadUrl(file, record._id, { attachment: false });
+    let previewContent;
 
     if (file.mimetype?.startsWith('text/')) {
-      // For text files, return simulated content
       previewContent = {
         type: 'text',
-        content: `Sample medical document content for ${file.originalName}:\n\nPatient: ${record.title}\nDate: ${new Date(record.metadata.recordDate).toLocaleDateString()}\nCategory: ${record.category}\n\nThis is a simulated preview of the medical document. In a real implementation, the actual file content would be retrieved from storage and displayed here.`
+        url: fileStreamUrl,
+        content: `Preview available for ${file.originalName}. Use the download URL to retrieve the original file.`,
       };
     } else if (file.mimetype === 'application/pdf') {
       previewContent = {
         type: 'pdf',
-        content: 'PDF content would be displayed here using a PDF viewer component',
-        url: fileStreamUrl
+        content: 'PDF preview available via secure signed URL',
+        url: fileStreamUrl,
       };
     } else if (file.mimetype?.startsWith('image/')) {
       previewContent = {
         type: 'image',
         url: fileStreamUrl,
-        alt: file.originalName
+        alt: file.originalName,
       };
     } else {
       previewContent = {
         type: 'unsupported',
-        content: 'File preview not available for this file type. Please download to view.'
+        content: 'File preview not available for this file type. Please download to view.',
       };
     }
 
-    return Response.json({
-      file: {
-        id: file.filename,
-        name: file.originalName,
-        size: file.size,
-        type: file.mimetype,
-        encrypted: file.encrypted || false,
+    return Response.json(
+      {
+        file: {
+          id: file.filename,
+          name: file.originalName,
+          size: file.size,
+          type: file.mimetype,
+          encrypted: file.encrypted || false,
+        },
+        record: {
+          id: record._id,
+          title: record.title,
+          description: record.description,
+          category: record.category,
+          recordDate: record.metadata?.recordDate,
+        },
+        preview: previewContent,
+        accessLogged: true,
       },
-      record: {
-        id: record._id,
-        title: record.title,
-        description: record.description,
-        category: record.category,
-        recordDate: record.metadata.recordDate,
-      },
-      preview: previewContent,
-      accessLogged: true,
-    });
+      { headers: { 'Cache-Control': 'no-store', 'X-Request-Id': requestId } }
+    );
   } catch (error) {
-    console.error('View file error:', error);
-    return Response.json({ error: 'Internal server error' }, { status: 500 });
+    return handleApiError(error, { request, requestId, route: 'GET /api/files/view/[fileId]' });
   }
 }
